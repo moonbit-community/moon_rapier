@@ -2373,7 +2373,7 @@ fn split_values(text : String, sep : String) -> Array[String] {
 
 ///|
 fn parse_int_value(text : String) -> Int32 {
-  let result = try @string.parse_int(text[:], base=10) catch {
+  let result = try @string.parse_int(text[:], radix=10) catch {
     err => Err(err)
   } noraise {
     value => Ok(value)
@@ -2401,7 +2401,7 @@ fn parse_real_value(text : String) -> @core.Real {
 
 ///|
 fn parse_u64_value(text : String) -> UInt64 {
-  let result = try @string.parse_uint64(text[:], base=10) catch {
+  let result = try @string.parse_uint64(text[:], radix=10) catch {
     err => Err(err)
   } noraise {
     value => Ok(value)

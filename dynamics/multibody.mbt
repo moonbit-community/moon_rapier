@@ -1872,7 +1872,7 @@ fn mb_split_values(text : String, sep : String) -> Array[String] {
 
 ///|
 fn mb_parse_int_value(text : String) -> Int32 {
-  let result = try @string.parse_int(text[:], base=10) catch {
+  let result = try @string.parse_int(text[:], radix=10) catch {
     err => Err(err)
   } noraise {
     value => Ok(value)

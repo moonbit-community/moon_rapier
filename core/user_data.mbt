@@ -40,7 +40,7 @@ pub fn UserData128::from_u64(value : UInt64) -> UserData128 {
 /// Back-compat helper: interpret the given `Int` as an unsigned payload truncated to 64 bits,
 /// stored in the low 64 bits of this `UserData128`.
 pub fn UserData128::from_int_truncate(value : Int32) -> UserData128 {
-  let lo = UInt64::extend_uint(value.reinterpret_as_uint())
+  let lo = value.reinterpret_as_uint().to_uint64()
   UserData128::from_u64(lo)
 }
 

@@ -74,7 +74,7 @@ pub(all) enum Shape3D {
     Array[(Int32, Int32, Int32)],
     Int32,
     Int32,
-    Int32
+    Int32,
   )
   TriMesh(Array[@core.Vec3], Array[(Int32, Int32, Int32)])
 }
@@ -1077,9 +1077,9 @@ pub fn ColliderBuilder3D::round_convex_decomposition(
     for ii in start..<end {
       let tid = tri_ids[ii]
       let (i0, i1, i2) = tris[tid]
-      used.add(i0)
-      used.add(i1)
-      used.add(i2)
+      used.insert(i0)
+      used.insert(i1)
+      used.insert(i2)
     }
     let pts : Array[@core.Vec3] = []
     for vid in used.to_array() {
@@ -1129,7 +1129,7 @@ pub fn ColliderBuilder3D::voxels_from_points(
     let ix = floor_div_to_int(p.x, voxel_size.x)
     let iy = floor_div_to_int(p.y, voxel_size.y)
     let iz = floor_div_to_int(p.z, voxel_size.z)
-    occupied.add((ix, iy, iz))
+    occupied.insert((ix, iy, iz))
   }
   if occupied.is_empty() {
     return None

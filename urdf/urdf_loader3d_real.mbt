@@ -742,7 +742,7 @@ pub fn UrdfRobot3DReal::insert_3d_real(
     capacity=self.joints.length(),
   )
   for j in self.joints {
-    children.add(j.child)
+    children.insert(j.child)
   }
   let roots : Array[String] = []
   for i in 0..<self.links.length() {
