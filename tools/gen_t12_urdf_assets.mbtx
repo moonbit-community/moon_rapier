@@ -1,0 +1,309 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/float",
+  "moonbitlang/core/path",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+/// Generate test-only embedded assets for the 3DReal URDF parity test.
+///
+/// Outputs:
+///   - rapier_full/t12_urdf_assets_test.mbt
+///
+/// This script reads:
+///   - rapier-reference/assets/3d/T12/urdf/T12.URDF
+///   - rapier-reference/assets/3d/T12/meshes/*.STL
+///
+/// and emits:
+///   - a function returning the URDF XML as a String (built via StringBuilder)
+///   - a function returning a HashMap mesh_filename -> (mins, maxs) AABB
+
+///|
+const DEFAULT_URDF_PATH : String = "rapier-reference/assets/3d/T12/urdf/T12.URDF"
+
+///|
+const DEFAULT_MESH_DIR : String = "rapier-reference/assets/3d/T12/meshes"
+
+///|
+const DEFAULT_OUT_PATH : String = "rapier_full/t12_urdf_assets_test.mbt"
+
+///|
+fn read_u32_le(bytes : Bytes, offset : Int32) -> UInt32 {
+  let b0 = bytes[offset].to_uint()
+  let b1 = bytes[offset + 1].to_uint()
+  let b2 = bytes[offset + 2].to_uint()
+  let b3 = bytes[offset + 3].to_uint()
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+///|
+fn read_f32_le(bytes : Bytes, offset : Int32) -> Float {
+  Float::reinterpret_from_uint(read_u32_le(bytes, offset))
+}
+
+///|
+async fn read_stl_bounds(
+  path : String,
+) -> ((Float, Float, Float), (Float, Float, Float)) {
+  let bytes = @fs.read_binary(path)
+  if bytes.length() < 84 {
+    fail("invalid STL (missing tri count): \{path}")
+  }
+  let n = read_u32_le(bytes, 80).reinterpret_as_int()
+  let mut minx = @float.infinity
+  let mut miny = @float.infinity
+  let mut minz = @float.infinity
+  let mut maxx = @float.neg_infinity
+  let mut maxy = @float.neg_infinity
+  let mut maxz = @float.neg_infinity
+
+  for t in 0..<n {
+    let off = 84 + t * 50
+    if off + 50 > bytes.length() {
+      break
+    }
+    // normal (3f) + v1 (3f) + v2 (3f) + v3 (3f) + attr (H)
+    for v in 0..<3 {
+      let base = off + 12 + v * 12
+      let x = read_f32_le(bytes, base)
+      let y = read_f32_le(bytes, base + 4)
+      let z = read_f32_le(bytes, base + 8)
+      if x < minx {
+        minx = x
+      }
+      if y < miny {
+        miny = y
+      }
+      if z < minz {
+        minz = z
+      }
+      if x > maxx {
+        maxx = x
+      }
+      if y > maxy {
+        maxy = y
+      }
+      if z > maxz {
+        maxz = z
+      }
+    }
+  }
+  ((minx, miny, minz), (maxx, maxy, maxz))
+}
+
+///|
+fn esc_mbt_string(s : StringView) -> String {
+  s
+  .to_owned()
+  .replace_all(old="\\", new="\\\\")
+  .replace_all(old="\"", new="\\\"")
+}
+
+///|
+fn format_f6(v : Float) -> String {
+  let d = v.to_double()
+  let neg = d < 0.0
+  let abs_d = if neg { -d } else { d }
+  let scaled = (abs_d * 1_000_000.0 + 0.5).to_int64()
+  let whole = scaled / 1_000_000L
+  let frac = scaled % 1_000_000L
+  let frac_raw = frac.to_string()
+  let sb = StringBuilder()
+  if neg {
+    sb.write_char('-')
+  }
+  sb.write_string(whole.to_string())
+  sb.write_char('.')
+  for _ in frac_raw.length()..<6 {
+    sb.write_char('0')
+  }
+  sb.write_string(frac_raw)
+  sb.to_string()
+}
+
+///|
+fn lex_compare(a : String, b : String) -> Int32 {
+  let len = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<len {
+    let ca = a.code_unit_at(i)
+    let cb = b.code_unit_at(i)
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+  }
+  a.length().compare(b.length())
+}
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  if text.is_empty() {
+    return []
+  }
+  let lines : Array[String] = []
+  let trimmed = match text.strip_suffix("\n") {
+    Some(s) => s
+    None => text.to_string_view()
+  }
+  for raw in trimmed.split("\n") {
+    lines.push(raw.trim_end(chars="\r").to_owned())
+  }
+  lines
+}
+
+///|
+fn print_help() -> Unit {
+  println(
+    "Usage: moon run --target native tools/gen_t12_urdf_assets.mbtx [-- [OPTIONS]]",
+  )
+  println("")
+  println("Options:")
+  println(
+    "  --urdf <PATH>      Path to T12.URDF (default: \{DEFAULT_URDF_PATH})",
+  )
+  println(
+    "  --mesh-dir <PATH>  Directory with *.STL meshes (default: \{DEFAULT_MESH_DIR})",
+  )
+  println(
+    "  --out <PATH>       Output .mbt file (default: \{DEFAULT_OUT_PATH})",
+  )
+  println("  -h, --help         Show this help message")
+}
+
+///|
+fn main {
+  let mut urdf_path = DEFAULT_URDF_PATH
+  let mut mesh_dir = DEFAULT_MESH_DIR
+  let mut out_path = DEFAULT_OUT_PATH
+
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "-h" | "--help" => {
+        print_help()
+        return
+      }
+      "--urdf" => {
+        if i + 1 >= args.length() {
+          @stdio.stderr.text.write_string("missing value for --urdf\n")
+          @env.exit(2)
+        }
+        urdf_path = args[i + 1]
+        i += 2
+      }
+      "--mesh-dir" => {
+        if i + 1 >= args.length() {
+          @stdio.stderr.text.write_string("missing value for --mesh-dir\n")
+          @env.exit(2)
+        }
+        mesh_dir = args[i + 1]
+        i += 2
+      }
+      "--out" => {
+        if i + 1 >= args.length() {
+          @stdio.stderr.text.write_string("missing value for --out\n")
+          @env.exit(2)
+        }
+        out_path = args[i + 1]
+        i += 2
+      }
+      other => {
+        @stdio.stderr.text.write_string("unknown argument: \{other}\n")
+        @env.exit(2)
+      }
+    }
+  }
+
+  let meshes : Array[String] = []
+  if @fs.exists(mesh_dir) {
+    for entry in @fs.readdir(mesh_dir, sort=false) {
+      if entry.has_suffix(".STL") {
+        meshes.push(entry)
+      }
+    }
+  }
+  meshes.sort_by(lex_compare)
+  if meshes.is_empty() {
+    @stdio.stderr.text.write_string("no meshes found under: \{mesh_dir}\n")
+    @env.exit(1)
+  }
+
+  let bounds : Array[(String, ((Float, Float, Float), (Float, Float, Float)))] = []
+  for name in meshes {
+    let full_path = (@path.Path(mesh_dir) / @path.Path(name)).to_string()
+    bounds.push((name, read_stl_bounds(full_path)))
+  }
+
+  let urdf_lines = split_lines(@fs.read_text(urdf_path))
+
+  let license_header =
+    #|// Copyright 2025 International Digital Economy Academy
+    #|//
+    #|// Licensed under the Apache License, Version 2.0 (the "License");
+    #|// you may not use this file except in compliance with the License.
+    #|// You may obtain a copy of the License at
+    #|//
+    #|//     http://www.apache.org/licenses/LICENSE-2.0
+    #|//
+    #|// Unless required by applicable law or agreed to in writing, software
+    #|// distributed under the License is distributed on an "AS IS" BASIS,
+    #|// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    #|// See the License for the specific language governing permissions and
+    #|// limitations under the License.
+    #|
+
+  let out = StringBuilder()
+  out.write_string(license_header)
+  out.write_string(
+    "\n///|\n/// Test-only embedded assets for the T12 URDF parity test.\n\n",
+  )
+  out.write_string("pub fn t12_urdf_xml() -> String {\n")
+  out.write_string("  let b = StringBuilder()\n")
+  for line in urdf_lines {
+    out.write_string("  b.write_string(\"\{esc_mbt_string(line)}\\n\")\n")
+  }
+  out.write_string("  b.to_string()\n")
+  out.write_string("}\n\n")
+
+  out.write_string(
+    "pub fn t12_mesh_bounds_map() -> @hashmap.HashMap[String, (@core.Vec3, @core.Vec3)] {\n",
+  )
+  out.write_string(
+    "  let m : @hashmap.HashMap[String, (@core.Vec3, @core.Vec3)] = HashMap([], capacity=\{bounds.length()})\n",
+  )
+  for item in bounds {
+    let (name, ((mn0, mn1, mn2), (mx0, mx1, mx2))) = item
+    out.write_string(
+      "  m.set(\"\{name}\", (Vec3(\{format_f6(mn0)}F, \{format_f6(mn1)}F, \{format_f6(mn2)}F), Vec3(\{format_f6(mx0)}F, \{format_f6(mx1)}F, \{format_f6(mx2)}F)))\n",
+    )
+  }
+  out.write_string("  m\n")
+  out.write_string("}\n")
+
+  let out_dir = @path.Path(out_path).dirname().to_string()
+  if !out_dir.is_empty() && out_dir != "." {
+    @fs.mkdir(out_dir, recursive=true, allow_existing=true)
+  }
+  @fs.write_text(out_path, out.to_string(), create_mode=CreateOrTruncate)
+  println(
+    "wrote \{out_path}: \{urdf_lines.length()} lines, \{bounds.length()} meshes",
+  )
+}

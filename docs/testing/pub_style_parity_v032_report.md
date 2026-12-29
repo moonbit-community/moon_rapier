@@ -7,8 +7,8 @@
 
 ## Audit Commands
 
-- `python3 tools/rapier_pub_audit.py run`
-- `python3 tools/rapier_pub_style_audit.py run`
+- `moon run --target native tools/rapier_pub_audit.mbtx -- run`
+- `moon run --target native tools/rapier_pub_style_audit.mbtx -- run`
 
 ## Public Coverage Result
 

@@ -1,0 +1,1763 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+/// Rapier public surface audit for this MoonBit port.
+///
+/// This script produces:
+/// - rustdoc-derived public API surface for rapier2d and rapier3d (v0.32.0) using
+///   rustdoc JSON (unstable rustdoc format; enabled with RUSTC_BOOTSTRAP=1).
+/// - MoonBit export surface from */pkg.generated.mbti and */spec.mbt.
+/// - A report with per-bucket missing lists (control/counters/data/dynamics/geometry/
+///   pipeline/utils + lib.rs bucket).
+///
+/// Usage:
+///   moon run --target native tools/rapier_pub_audit.mbtx -- run
+///   moon run --target native tools/rapier_pub_audit.mbtx -- run-f64
+///   moon run --target native tools/rapier_pub_audit.mbtx -- extract-moon-exports --root <DIR>
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut cur = @path.Path(start)
+  for _ in 0..<16 {
+    if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+      return cur.to_string()
+    }
+    let parent = cur.dirname()
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  start
+}
+
+///|
+async fn eprintln(msg : String) -> Unit {
+  @stdio.stderr.text.write_string(msg + "\n")
+}
+
+///|
+fn lex_compare(a : String, b : String) -> Int32 {
+  let len = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<len {
+    let ca = a.code_unit_at(i)
+    let cb = b.code_unit_at(i)
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+  }
+  a.length().compare(b.length())
+}
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  if text.is_empty() {
+    return []
+  }
+  let lines : Array[String] = []
+  let trimmed = match text.strip_suffix("\n") {
+    Some(s) => s
+    None => text.to_string_view()
+  }
+  for raw in trimmed.split("\n") {
+    lines.push(raw.trim_end(chars="\r").to_owned())
+  }
+  lines
+}
+
+///|
+fn normalize_name(s : String) -> String {
+  let mut s2 = s.replace_all(old="3DReal", new="")
+  match s2.strip_suffix("2D") {
+    Some(x) => s2 = x.to_owned()
+    None => ()
+  }
+  match s2.strip_suffix("3D") {
+    Some(x) => s2 = x.to_owned()
+    None => ()
+  }
+  match s2.strip_suffix("2") {
+    Some(x) => s2 = x.to_owned()
+    None =>
+      match s2.strip_suffix("3") {
+        Some(x) => s2 = x.to_owned()
+        None => ()
+      }
+  }
+  s2
+}
+
+///|
+fn extract_quoted_strings(s : StringView) -> Array[String] {
+  let res : Array[String] = []
+  let chars = s.to_array()
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '"' {
+      i += 1
+      let sb = StringBuilder()
+      while i < chars.length() && chars[i] != '"' {
+        sb.write_char(chars[i])
+        i += 1
+      }
+      if i < chars.length() && chars[i] == '"' {
+        res.push(sb.to_string())
+        i += 1
+      }
+    } else {
+      i += 1
+    }
+  }
+  res
+}
+
+///|
+fn parse_single_quoted_value(s : StringView) -> String? {
+  let t = s.trim()
+  match t.strip_prefix("\"") {
+    Some(rest) =>
+      match rest.strip_suffix("\"") {
+        Some(inner) =>
+          if inner.contains_char('"') {
+            None
+          } else {
+            Some(inner.to_owned())
+          }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn parse_kv_line(s : StringView) -> (String, StringView)? {
+  match s.strip_prefix("\"") {
+    Some(rest) =>
+      match rest.split_once("\"") {
+        Some((key, after_key)) => {
+          if key.is_empty() {
+            return None
+          }
+          let trimmed = after_key.trim_start(chars=" \t")
+          match trimmed.strip_prefix("=") {
+            Some(val_part) => {
+              let val = val_part.trim()
+              if val.is_empty() {
+                None
+              } else {
+                Some((key.to_owned(), val))
+              }
+            }
+            None => None
+          }
+        }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+async fn parse_mapping_toml(
+  path : String,
+) -> (Map[String, Array[String]], Map[String, String]) {
+  let mut table : String? = None
+  let mapping : Map[String, Array[String]] = Map([])
+  let ignore_map : Map[String, String] = Map([])
+
+  if !@fs.exists(path) {
+    return (mapping, ignore_map)
+  }
+
+  let lines = split_lines(@fs.read_text(path))
+  for idx, line in lines {
+    let ln = idx + 1
+    let s = line.trim()
+    if s.is_empty() || s.has_prefix("#") {
+      continue
+    }
+    if s.has_prefix("[") && s.has_suffix("]") {
+      let inner = s.strip_prefix("[").unwrap().strip_suffix("]").unwrap()
+      table = Some(inner.trim().to_owned())
+      continue
+    }
+    match (parse_kv_line(s), table) {
+      (Some((key, val)), Some("ignore")) =>
+        match parse_single_quoted_value(val) {
+          Some(reason) => ignore_map[key] = reason
+          None => fail("\{path}:\{ln}: ignore values must be quoted strings")
+        }
+      (Some((key, val)), Some("map")) =>
+        if val.has_prefix("[") {
+          mapping[key] = extract_quoted_strings(val)
+        } else {
+          match parse_single_quoted_value(val) {
+            Some(v) =>
+              if v.is_empty() {
+                fail(
+                  "\{path}:\{ln}: map values must be quoted string or string array",
+                )
+              } else {
+                mapping[key] = [v]
+              }
+            None =>
+              fail(
+                "\{path}:\{ln}: map values must be quoted string or string array",
+              )
+          }
+        }
+      _ => fail("\{path}:\{ln}: unsupported TOML line: \{line}")
+    }
+  }
+  (mapping, ignore_map)
+}
+
+///|
+async fn write_json(path : String, obj : Json) -> Unit {
+  let parent = @path.Path(path).dirname().to_string()
+  if !parent.is_empty() && parent != "." {
+    @fs.mkdir(parent, recursive=true, allow_existing=true)
+  }
+  @fs.write_text(
+    path,
+    obj.stringify(indent=2) + "\n",
+    create_mode=CreateOrTruncate,
+  )
+}
+
+///|
+async fn build_rustdoc_json(
+  rapier_ref : String,
+  package_name : String,
+  crate_name : String,
+  features : String?,
+) -> String {
+  let args : Array[String] = ["rustdoc", "-p", package_name]
+  match features {
+    Some(f) if !f.is_empty() => {
+      args.push("--features")
+      args.push(f)
+    }
+    _ => ()
+  }
+  args.push("--")
+  args.push("-Z")
+  args.push("unstable-options")
+  args.push("--output-format")
+  args.push("json")
+
+  eprintln("+ cargo " + args.join(" "))
+  let res = @process.run(
+    "cargo",
+    args,
+    cwd=rapier_ref,
+    extra_env={ "RUSTC_BOOTSTRAP": "1" },
+    inherit_env=true,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    @env.exit(res.exit_code)
+  }
+
+  let out = (@path.Path(rapier_ref) /
+  @path.Path("target/doc") /
+  @path.Path("\{crate_name}.json")).to_string()
+  if !@fs.exists(out) {
+    fail("rustdoc JSON not found at \{out}")
+  }
+  out
+}
+
+///|
+fn json_id_to_string(v : Json) -> String {
+  match v {
+    String(s) => s
+    Number(_, repr=Some(r)) => r
+    Number(n, repr=None) => n.to_int64().to_string()
+    _ => ""
+  }
+}
+
+///|
+fn json_id_to_int(v : Json) -> Int32 {
+  match v {
+    Number(n, ..) => n.to_int()
+    String(s) =>
+      try @string.parse_int(s) catch {
+        _ => 0
+      } noraise {
+        x => x
+      }
+    _ => 0
+  }
+}
+
+///|
+fn bucket_for_rust_path(path : String) -> String {
+  let segs = path.split("::").collect()
+  if segs.length() >= 2 {
+    match segs[1].to_owned() {
+      "control"
+      | "counters"
+      | "data"
+      | "dynamics"
+      | "geometry"
+      | "pipeline"
+      | "utils" as b => return b
+      _ => ()
+    }
+  }
+  "lib"
+}
+
+///|
+priv struct RapierItem {
+  path : String
+  kind : String
+  bucket : String
+  item_id : Int32?
+}
+
+///|
+priv struct RapierSurface {
+  crate_name : String
+  items : Array[RapierItem]
+}
+
+///|
+fn rapier_surface_to_json(surface : RapierSurface) -> Json {
+  let items_json : Array[Json] = []
+  for it in surface.items {
+    let obj : Map[String, Json] = Map([])
+    obj["bucket"] = Json::string(it.bucket)
+    match it.item_id {
+      Some(id) => obj["item_id"] = Json::number(id.to_double())
+      None => ()
+    }
+    obj["kind"] = Json::string(it.kind)
+    obj["path"] = Json::string(it.path)
+    items_json.push(Json::object(obj))
+  }
+  let root : Map[String, Json] = Map([])
+  root["crate"] = Json::string(surface.crate_name)
+  root["items"] = Json::array(items_json)
+  Json::object(root)
+}
+
+///|
+fn map_rustdoc_kind(k : String) -> String {
+  match k {
+    "module" => "mod"
+    "function" => "fn"
+    "constant" => "const"
+    "type_alias" => "type"
+    "variant" => "variant"
+    "struct" => "struct"
+    "enum" => "enum"
+    "trait" => "trait"
+    "" => "unknown"
+    other => other
+  }
+}
+
+///|
+async fn extract_rapier_pub_surface(
+  rustdoc_json_path : String,
+  crate_name : String,
+) -> RapierSurface {
+  let data = @json.parse(@fs.read_text(rustdoc_json_path))
+  guard data is Object(root_obj) &&
+    root_obj.get("index") is Some(Object(index)) &&
+    root_obj.get("root") is Some(root_id_json) else {
+    fail("unexpected rustdoc JSON shape for \{crate_name}")
+  }
+
+  let root_id = json_id_to_string(root_id_json)
+  guard index.get(root_id) is Some(Object(root_item)) &&
+    root_item.get("inner") is Some(Object(root_inner)) &&
+    root_inner.get("module") is Some(Object(root_mod)) &&
+    root_mod.get("is_crate") is Some(True) else {
+    fail("unexpected rustdoc JSON root module shape for \{crate_name}")
+  }
+
+  let id_to_path : Map[String, String] = Map([])
+  let id_to_kind : Map[String, String] = Map([])
+  match root_obj.get("paths") {
+    Some(Object(paths_map)) =>
+      for item_id, info in paths_map {
+        guard info is Object(info_obj) else { continue }
+        guard info_obj.get("path") is Some(Array(path_arr)) &&
+          !path_arr.is_empty() else {
+          continue
+        }
+        let segs : Array[String] = []
+        for seg in path_arr {
+          if seg is String(s) {
+            segs.push(s)
+          }
+        }
+        if segs.is_empty() {
+          continue
+        }
+        id_to_path[item_id] = segs.join("::")
+        let kind_str = match info_obj.get("kind") {
+          Some(String(k)) => k
+          _ => ""
+        }
+        id_to_kind[item_id] = kind_str
+      }
+    _ => ()
+  }
+
+  let items : Array[RapierItem] = []
+  let seen : @hashset.HashSet[String] = @hashset.HashSet([])
+
+  fn add_item(
+    path : String,
+    kind : String,
+    bucket : String,
+    item_id : Int32?,
+  ) -> Unit {
+    let key = "\{path}#\{kind}"
+    if seen.contains(key) {
+      return
+    }
+    seen.insert(key)
+    items.push({ path, kind, bucket, item_id, })
+  }
+
+  fn process_inherent_impls(
+    type_path : String,
+    impl_ids : Array[Json],
+  ) -> Unit {
+    for impl_id_json in impl_ids {
+      let impl_id = json_id_to_string(impl_id_json)
+      guard index.get(impl_id) is Some(Object(impl_item)) &&
+        impl_item.get("inner") is Some(Object(impl_inner)) &&
+        impl_inner.get("impl") is Some(Object(imp)) else {
+        continue
+      }
+      match imp.get("trait") {
+        Some(Null) | None => ()
+        Some(_) => continue
+      }
+      guard imp.get("items") is Some(Array(assoc_ids)) else { continue }
+      for assoc_id_json in assoc_ids {
+        let assoc_id = json_id_to_string(assoc_id_json)
+        guard index.get(assoc_id) is Some(Object(assoc)) else { continue }
+        guard assoc.get("visibility") is Some(String("public")) else {
+          continue
+        }
+        guard assoc.get("name") is Some(String(name)) else { continue }
+        guard assoc.get("inner") is Some(Object(assoc_inner)) else { continue }
+        if assoc_inner.contains("function") {
+          add_item(
+            "\{type_path}::\{name}",
+            "method",
+            bucket_for_rust_path(type_path),
+            None,
+          )
+        } else if assoc_inner.contains("assoc_const") {
+          add_item(
+            "\{type_path}::\{name}",
+            "assoc_const",
+            bucket_for_rust_path(type_path),
+            None,
+          )
+        } else if assoc_inner.contains("assoc_type") {
+          add_item(
+            "\{type_path}::\{name}",
+            "assoc_type",
+            bucket_for_rust_path(type_path),
+            None,
+          )
+        }
+      }
+    }
+  }
+
+  add_item(crate_name, "mod", "lib", None)
+
+  let public_ids : Array[String] = []
+  let prefix = crate_name + "::"
+  for item_id, path in id_to_path {
+    if path.has_prefix(prefix) || path == crate_name {
+      public_ids.push(item_id)
+    }
+  }
+  public_ids.sort_by((a, b) => {
+    let ka = id_to_kind.get(a).unwrap_or("")
+    let kb = id_to_kind.get(b).unwrap_or("")
+    let cmp_k = lex_compare(ka, kb)
+    if cmp_k != 0 {
+      return cmp_k
+    }
+    let pa = id_to_path.get(a).unwrap_or("")
+    let pb = id_to_path.get(b).unwrap_or("")
+    lex_compare(pa, pb)
+  })
+
+  for item_id in public_ids {
+    let path = id_to_path.get(item_id).unwrap()
+    let kind0 = map_rustdoc_kind(id_to_kind.get(item_id).unwrap_or(""))
+    add_item(
+      path,
+      kind0,
+      bucket_for_rust_path(path),
+      Some(json_id_to_int(Json::string(item_id))),
+    )
+
+    guard index.get(item_id) is Some(Object(item)) &&
+      item.get("inner") is Some(Object(inner)) else {
+      continue
+    }
+
+    match inner.get("trait") {
+      Some(Object(tr)) =>
+        match tr.get("items") {
+          Some(Array(assoc_ids)) =>
+            for assoc_id_json in assoc_ids {
+              let assoc_id = json_id_to_string(assoc_id_json)
+              guard index.get(assoc_id) is Some(Object(assoc)) &&
+                assoc.get("name") is Some(String(aname)) &&
+                assoc.get("inner") is Some(Object(assoc_inner)) else {
+                continue
+              }
+              if assoc_inner.contains("function") {
+                add_item(
+                  "\{path}::\{aname}",
+                  "trait_method",
+                  bucket_for_rust_path(path),
+                  None,
+                )
+              } else if assoc_inner.contains("assoc_type") {
+                add_item(
+                  "\{path}::\{aname}",
+                  "assoc_type",
+                  bucket_for_rust_path(path),
+                  None,
+                )
+              } else if assoc_inner.contains("assoc_const") {
+                add_item(
+                  "\{path}::\{aname}",
+                  "assoc_const",
+                  bucket_for_rust_path(path),
+                  None,
+                )
+              }
+            }
+          _ => ()
+        }
+      _ => ()
+    }
+
+    match inner.get("struct") {
+      Some(Object(st)) => {
+        match st.get("kind") {
+          Some(Object(kind_obj)) =>
+            match kind_obj.get("plain") {
+              Some(Object(plain)) =>
+                match plain.get("fields") {
+                  Some(Array(field_ids)) =>
+                    for field_id_json in field_ids {
+                      let field_id = json_id_to_string(field_id_json)
+                      guard index.get(field_id) is Some(Object(fld)) &&
+                        fld.get("visibility") is Some(String("public")) &&
+                        fld.get("name") is Some(String(fname)) else {
+                        continue
+                      }
+                      add_item(
+                        "\{path}::\{fname}",
+                        "field",
+                        bucket_for_rust_path(path),
+                        None,
+                      )
+                    }
+                  _ => ()
+                }
+              _ => ()
+            }
+          _ => ()
+        }
+        match st.get("impls") {
+          Some(Array(impl_ids)) => process_inherent_impls(path, impl_ids)
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+
+    match inner.get("enum") {
+      Some(Object(en)) =>
+        match en.get("impls") {
+          Some(Array(impl_ids)) => process_inherent_impls(path, impl_ids)
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+
+  items.sort_by((a, b) => {
+    let c1 = lex_compare(a.bucket, b.bucket)
+    if c1 != 0 {
+      return c1
+    }
+    let c2 = lex_compare(a.kind, b.kind)
+    if c2 != 0 {
+      return c2
+    }
+    lex_compare(a.path, b.path)
+  })
+  { crate_name, items, }
+}
+
+///|
+fn is_ident_start(c : Char) -> Bool {
+  (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+///|
+fn is_ident_char(c : Char) -> Bool {
+  is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+///|
+fn is_ws(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+///|
+fn skip_ws(chars : Array[Char], pos : Int32) -> Int32 {
+  let mut i = pos
+  while i < chars.length() && is_ws(chars[i]) {
+    i += 1
+  }
+  i
+}
+
+///|
+fn read_ident(chars : Array[Char], pos : Int32) -> (String, Int32)? {
+  if pos >= chars.length() || !is_ident_start(chars[pos]) {
+    return None
+  }
+  let sb = StringBuilder()
+  let mut i = pos
+  while i < chars.length() && is_ident_char(chars[i]) {
+    sb.write_char(chars[i])
+    i += 1
+  }
+  Some((sb.to_string(), i))
+}
+
+///|
+fn strip_pub_prefix(chars : Array[Char], pos : Int32) -> Int32? {
+  let i = skip_ws(chars, pos)
+  match read_ident(chars, i) {
+    Some(("pub", j)) => {
+      let mut k = j
+      if k < chars.length() && chars[k] == '(' {
+        k += 1
+        while k < chars.length() && chars[k] != ')' {
+          k += 1
+        }
+        if k >= chars.length() {
+          return None
+        }
+        k += 1
+      }
+      let next = skip_ws(chars, k)
+      if next == k {
+        None
+      } else {
+        Some(next)
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn match_mbti_package(line : String) -> String? {
+  let t = line.trim()
+  match t.strip_prefix("package") {
+    Some(rest) => {
+      if rest.is_empty() || !is_ws(rest.to_array()[0]) {
+        return None
+      }
+      let q = rest.trim()
+      parse_single_quoted_value(q)
+    }
+    None => None
+  }
+}
+
+///|
+fn match_struct_field(line : String) -> String? {
+  let chars = line.to_array()
+  let mut i = skip_ws(chars, 0)
+  match read_ident(chars, i) {
+    Some(("mut", j)) => {
+      let next = skip_ws(chars, j)
+      if next > j {
+        i = next
+      }
+    }
+    _ => ()
+  }
+  match read_ident(chars, i) {
+    Some((name, j)) => {
+      let k = skip_ws(chars, j)
+      if k < chars.length() && chars[k] == ':' {
+        Some(name)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+///|
+fn match_enum_variant(line : String) -> String? {
+  let chars = line.to_array()
+  let i = skip_ws(chars, 0)
+  match read_ident(chars, i) {
+    Some((name, _)) => Some(name)
+    None => None
+  }
+}
+
+///|
+fn match_trait_method(line : String) -> String? {
+  let chars = line.to_array()
+  let mut i = skip_ws(chars, 0)
+  match read_ident(chars, i) {
+    Some(("fn", j)) => {
+      let next = skip_ws(chars, j)
+      if next > j {
+        i = next
+      }
+    }
+    _ => ()
+  }
+  match read_ident(chars, i) {
+    Some((name, j)) => {
+      let k = skip_ws(chars, j)
+      if k < chars.length() && chars[k] == '(' {
+        Some(name)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+///|
+fn match_block_start(line : String) -> (String, String)? {
+  let chars = line.to_array()
+  guard strip_pub_prefix(chars, 0) is Some(i) else { return None }
+  guard read_ident(chars, i) is Some((kw, j)) else { return None }
+  if kw != "struct" && kw != "enum" && kw != "trait" {
+    return None
+  }
+  let k = skip_ws(chars, j)
+  if k == j {
+    return None
+  }
+  guard read_ident(chars, k) is Some((name, m)) else { return None }
+  let n = skip_ws(chars, m)
+  if n < chars.length() && chars[n] == '{' {
+    let end = skip_ws(chars, n + 1)
+    if end == chars.length() {
+      return Some((kw, name))
+    }
+  }
+  None
+}
+
+///|
+fn match_mbti_using(line : String) -> String? {
+  let chars = line.to_array()
+  let i = skip_ws(chars, 0)
+  guard read_ident(chars, i) is Some(("pub", j)) else { return None }
+  let i2 = skip_ws(chars, j)
+  if i2 == j {
+    return None
+  }
+  guard read_ident(chars, i2) is Some(("using", j2)) else { return None }
+  let i3 = skip_ws(chars, j2)
+  if i3 == j2 || i3 >= chars.length() || chars[i3] != '@' {
+    return None
+  }
+  let mut k = i3 + 1
+  let start_pkg = k
+  while k < chars.length() && !is_ws(chars[k]) {
+    k += 1
+  }
+  if k == start_pkg {
+    return None
+  }
+  let i4 = skip_ws(chars, k)
+  if i4 == k || i4 >= chars.length() || chars[i4] != '{' {
+    return None
+  }
+  let sb = StringBuilder()
+  let mut m = i4 + 1
+  while m < chars.length() && chars[m] != '}' {
+    sb.write_char(chars[m])
+    m += 1
+  }
+  if m >= chars.length() || chars[m] != '}' {
+    return None
+  }
+  let end = skip_ws(chars, m + 1)
+  if end == chars.length() {
+    Some(sb.to_string())
+  } else {
+    None
+  }
+}
+
+///|
+fn extract_using_items(body : String) -> Array[(String, String)] {
+  // Returns list of (name, kind) where kind is "type" or "trait".
+  let res : Array[(String, String)] = []
+  let chars = body.to_array()
+  let mut i = 0
+  while i < chars.length() {
+    if is_ident_start(chars[i]) {
+      let prev_ok = i == 0 || !is_ident_char(chars[i - 1])
+      guard read_ident(chars, i) is Some((kw, j)) else {
+        i += 1
+        continue
+      }
+      if prev_ok && kw == "type" {
+        let k = skip_ws(chars, j)
+        if k > j {
+          match read_ident(chars, k) {
+            Some((orig, m)) => {
+              let mut name = orig
+              let mut next_pos = m
+              let p = skip_ws(chars, m)
+              if p > m {
+                match read_ident(chars, p) {
+                  Some(("as", q)) => {
+                    let r = skip_ws(chars, q)
+                    if r > q {
+                      match read_ident(chars, r) {
+                        Some((alias_name, s)) => {
+                          name = alias_name
+                          next_pos = s
+                        }
+                        None => ()
+                      }
+                    }
+                  }
+                  _ => ()
+                }
+              }
+              res.push((name, "type"))
+              i = next_pos
+              continue
+            }
+            None => ()
+          }
+        }
+      } else if prev_ok && kw == "trait" {
+        let k = skip_ws(chars, j)
+        if k > j {
+          match read_ident(chars, k) {
+            Some((name, m)) => {
+              res.push((name, "trait"))
+              i = m
+              continue
+            }
+            None => ()
+          }
+        }
+      }
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  res
+}
+
+///|
+fn match_mbti_const(line : String) -> (String, String?)? {
+  let chars = line.to_array()
+  guard strip_pub_prefix(chars, 0) is Some(i) else { return None }
+  guard read_ident(chars, i) is Some(("const", j)) else { return None }
+  let k = skip_ws(chars, j)
+  if k == j {
+    return None
+  }
+  guard read_ident(chars, k) is Some((name1, m)) else { return None }
+  if m + 1 < chars.length() && chars[m] == ':' && chars[m + 1] == ':' {
+    match read_ident(chars, m + 2) {
+      Some((name2, _)) => return Some((name1, Some(name2)))
+      None => ()
+    }
+  }
+  Some((name1, None))
+}
+
+///|
+fn match_mbti_alias(line : String) -> String? {
+  let t = line.trim()
+  match t.strip_prefix("#alias(") {
+    Some(rest) =>
+      match rest.strip_suffix(")") {
+        Some(inner) => {
+          let chars = inner.to_array()
+          match read_ident(chars, 0) {
+            Some((name, end)) if end == chars.length() => Some(name)
+            _ => None
+          }
+        }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn match_mbti_type(line : String) -> (String, String)? {
+  let chars = line.to_array()
+  guard strip_pub_prefix(chars, 0) is Some(i) else { return None }
+  guard read_ident(chars, i) is Some((kind, j)) else { return None }
+  if kind != "struct" && kind != "enum" && kind != "trait" && kind != "type" {
+    return None
+  }
+  let k = skip_ws(chars, j)
+  if k == j {
+    return None
+  }
+  match read_ident(chars, k) {
+    Some((name, _)) => Some((kind, name))
+    None => None
+  }
+}
+
+///|
+fn match_mbti_abstract_type(line : String) -> String? {
+  let chars = line.to_array()
+  let i = skip_ws(chars, 0)
+  guard read_ident(chars, i) is Some(("type", j)) else { return None }
+  let k = skip_ws(chars, j)
+  if k == j {
+    return None
+  }
+  match read_ident(chars, k) {
+    Some((name, _)) => Some(name)
+    None => None
+  }
+}
+
+///|
+fn match_mbti_fn(line : String) -> (String, String?)? {
+  let chars = line.to_array()
+  guard strip_pub_prefix(chars, 0) is Some(i) else { return None }
+  guard read_ident(chars, i) is Some(("fn", j)) else { return None }
+  let mut k = j
+  if k < chars.length() && chars[k] == '[' {
+    k += 1
+    let start_gen = k
+    while k < chars.length() && chars[k] != ']' {
+      k += 1
+    }
+    if k == start_gen || k >= chars.length() {
+      return None
+    }
+    k += 1
+  }
+  let m = skip_ws(chars, k)
+  if m == k {
+    return None
+  }
+  guard read_ident(chars, m) is Some((fn_name, n)) else { return None }
+  if n + 1 < chars.length() && chars[n] == ':' && chars[n + 1] == ':' {
+    match read_ident(chars, n + 2) {
+      Some((method_name, _)) => return Some((fn_name, Some(method_name)))
+      None => ()
+    }
+  }
+  Some((fn_name, None))
+}
+
+///|
+fn match_spec_type(line : String) -> (String, String)? {
+  let chars = line.to_array()
+  let i = skip_ws(chars, 0)
+  guard read_ident(chars, i) is Some(("pub", j)) else { return None }
+  let k = skip_ws(chars, j)
+  if k == j {
+    return None
+  }
+  guard read_ident(chars, k) is Some((kind, m)) else { return None }
+  if kind != "struct" && kind != "enum" && kind != "trait" && kind != "type" {
+    return None
+  }
+  let n = skip_ws(chars, m)
+  if n == m {
+    return None
+  }
+  match read_ident(chars, n) {
+    Some((name, _)) => Some((kind, name))
+    None => None
+  }
+}
+
+///|
+fn match_spec_fn(line : String) -> String? {
+  let chars = line.to_array()
+  let i = skip_ws(chars, 0)
+  guard read_ident(chars, i) is Some(("pub", j)) else { return None }
+  let k = skip_ws(chars, j)
+  if k == j {
+    return None
+  }
+  guard read_ident(chars, k) is Some(("fn", m)) else { return None }
+  let n = skip_ws(chars, m)
+  if n == m {
+    return None
+  }
+  match read_ident(chars, n) {
+    Some((name, _)) => Some(name)
+    None => None
+  }
+}
+
+///|
+priv struct MoonExport {
+  pkg : String
+  symbol : String
+  kind : String
+  src : String
+}
+
+///|
+fn moon_exports_to_json(exports : Array[MoonExport]) -> Json {
+  let arr : Array[Json] = []
+  for e in exports {
+    let obj : Map[String, Json] = Map([])
+    obj["kind"] = Json::string(e.kind)
+    obj["pkg"] = Json::string(e.pkg)
+    obj["src"] = Json::string(e.src)
+    obj["symbol"] = Json::string(e.symbol)
+    arr.push(Json::object(obj))
+  }
+  let root : Map[String, Json] = Map([])
+  root["exports"] = Json::array(arr)
+  Json::object(root)
+}
+
+///|
+async fn extract_moon_exports(root : String) -> Array[MoonExport] {
+  let exports : Array[MoonExport] = []
+  let seen : @hashset.HashSet[String] = @hashset.HashSet([])
+
+  fn add(pkg : String, sym : String, kind : String, src : String) -> Unit {
+    let key = "\{pkg}::\{sym}#\{kind}"
+    if seen.contains(key) {
+      return
+    }
+    seen.insert(key)
+    exports.push({ pkg, symbol: "\{pkg}::\{sym}", kind, src, })
+  }
+
+  let entries = @fs.readdir(root, include_hidden=false, sort=false)
+  entries.sort_by(lex_compare)
+  let root_path = @path.Path(root)
+  let dirs : Array[String] = []
+  for entry in entries {
+    let dir_path = (root_path / @path.Path(entry)).to_string()
+    let is_dir = try (@fs.kind(dir_path) is Directory) catch {
+      _ => false
+    }
+    if is_dir {
+      dirs.push(entry)
+    }
+  }
+
+  // First pass: */pkg.generated.mbti
+  for entry in dirs {
+    let dir_path = root_path / @path.Path(entry)
+    let mbti_path = (dir_path / @path.Path("pkg.generated.mbti")).to_string()
+    if !@fs.exists(mbti_path) {
+      continue
+    }
+    let mut pkg : String? = None
+    let mut current_struct : String? = None
+    let mut current_enum : String? = None
+    let mut current_trait : String? = None
+    let src = "\{entry}/pkg.generated.mbti"
+    for line in split_lines(@fs.read_text(mbti_path)) {
+      match match_mbti_package(line) {
+        Some(p) => {
+          pkg = Some(p)
+          continue
+        }
+        None => ()
+      }
+      guard pkg is Some(pkg_name) else { continue }
+
+      if current_struct is Some(st_name) {
+        if line.trim() == "}" {
+          current_struct = None
+        } else {
+          match match_struct_field(line) {
+            Some(field) => add(pkg_name, "\{st_name}::\{field}", "field", src)
+            None => ()
+          }
+        }
+        continue
+      }
+
+      if current_enum is Some(en_name) {
+        if line.trim() == "}" {
+          current_enum = None
+        } else {
+          match match_enum_variant(line) {
+            Some(variant) =>
+              add(pkg_name, "\{en_name}::\{variant}", "variant", src)
+            None => ()
+          }
+        }
+        continue
+      }
+
+      if current_trait is Some(tr_name) {
+        if line.trim() == "}" {
+          current_trait = None
+        } else {
+          match match_trait_method(line) {
+            Some(mname) =>
+              add(pkg_name, "\{tr_name}::\{mname}", "trait_method", src)
+            None => ()
+          }
+        }
+        continue
+      }
+
+      match match_block_start(line) {
+        Some(("struct", name)) => {
+          current_struct = Some(name)
+          add(pkg_name, name, "struct", src)
+          continue
+        }
+        Some(("enum", name)) => {
+          current_enum = Some(name)
+          add(pkg_name, name, "enum", src)
+          continue
+        }
+        Some(("trait", name)) => {
+          current_trait = Some(name)
+          add(pkg_name, name, "trait", src)
+          continue
+        }
+        _ => ()
+      }
+
+      match match_mbti_using(line) {
+        Some(body) => {
+          for pair in extract_using_items(body) {
+            let (name, kind) = pair
+            add(pkg_name, name, kind, src)
+          }
+          continue
+        }
+        None => ()
+      }
+
+      match match_mbti_const(line) {
+        Some((name1, Some(name2))) => {
+          add(pkg_name, "\{name1}::\{name2}", "assoc_const", src)
+          continue
+        }
+        Some((name1, None)) => {
+          add(pkg_name, name1, "const", src)
+          continue
+        }
+        None => ()
+      }
+
+      match match_mbti_alias(line) {
+        Some(name) => {
+          add(pkg_name, name, "type", src)
+          continue
+        }
+        None => ()
+      }
+
+      match match_mbti_type(line) {
+        Some((kind, name)) => {
+          add(pkg_name, name, kind, src)
+          continue
+        }
+        None => ()
+      }
+
+      match match_mbti_abstract_type(line) {
+        Some(name) => {
+          add(pkg_name, name, "type", src)
+          continue
+        }
+        None => ()
+      }
+
+      match match_mbti_fn(line) {
+        Some((fn_name, Some(method_name))) => {
+          add(pkg_name, "\{fn_name}::\{method_name}", "method", src)
+          continue
+        }
+        Some((fn_name, None)) => {
+          add(pkg_name, fn_name, "fn", src)
+          continue
+        }
+        None => ()
+      }
+    }
+  }
+
+  // Second pass: */spec.mbt
+  for entry in dirs {
+    let dir_path = root_path / @path.Path(entry)
+    let spec_path = (dir_path / @path.Path("spec.mbt")).to_string()
+    if !@fs.exists(spec_path) {
+      continue
+    }
+    let pkg_name = "Milky2018/moon_rapier/\{entry}"
+    let src = "\{entry}/spec.mbt"
+    for line in split_lines(@fs.read_text(spec_path)) {
+      match match_spec_type(line) {
+        Some((kind, name)) => add(pkg_name, name, kind, src)
+        None => ()
+      }
+      match match_spec_fn(line) {
+        Some(name) => add(pkg_name, name, "fn", src)
+        None => ()
+      }
+    }
+  }
+
+  exports.sort_by((a, b) => {
+    let c1 = lex_compare(a.pkg, b.pkg)
+    if c1 != 0 {
+      return c1
+    }
+    let c2 = lex_compare(a.kind, b.kind)
+    if c2 != 0 {
+      return c2
+    }
+    lex_compare(a.symbol, b.symbol)
+  })
+  exports
+}
+
+///|
+fn last_segment(path : String) -> String {
+  let segs = path.split("::").collect()
+  if segs.is_empty() {
+    path
+  } else {
+    segs[segs.length() - 1].to_owned()
+  }
+}
+
+///|
+fn mapping_keys_for(path : String) -> Array[String] {
+  let keys : Array[String] = [path]
+  let pairs = [
+    ("rapier2d_f64::", "rapier2d::"),
+    ("rapier3d_f64::", "rapier3d::"),
+    ("rapier2d::", "rapier2d_f64::"),
+    ("rapier3d::", "rapier3d_f64::"),
+  ]
+  for pair in pairs {
+    let (prefix, repl) = pair
+    match path.strip_prefix(prefix) {
+      Some(rest) => {
+        let candidate = repl + rest.to_owned()
+        if !keys.contains(candidate) {
+          keys.push(candidate)
+        }
+      }
+      None => ()
+    }
+  }
+  keys
+}
+
+///|
+priv struct ReportTotals {
+  items : Int32
+  covered : Int32
+  missing : Int32
+}
+
+///|
+async fn report_missing_multi(
+  root : String,
+  rapiers : Map[String, RapierSurface],
+  moon_exports : Array[MoonExport],
+  mapping_path : String,
+) -> (Json, Map[String, ReportTotals]) {
+  let (mapping, ignore_map) = parse_mapping_toml(mapping_path)
+
+  let moon_syms : @hashset.HashSet[String] = @hashset.HashSet([])
+  let moon_names : @hashset.HashSet[String] = @hashset.HashSet([])
+  let moon_norm_names : @hashset.HashSet[String] = @hashset.HashSet([])
+  let moon_tails : Array[(String, String, String, String)] = []
+
+  for e in moon_exports {
+    let sym = e.symbol
+    if !moon_syms.contains(sym) {
+      moon_syms.insert(sym)
+      let parts = sym.split("::").collect()
+      let last = parts[parts.length() - 1].to_owned()
+      moon_names.insert(last)
+      moon_norm_names.insert(normalize_name(last))
+      if parts.length() >= 2 {
+        let t = parts[parts.length() - 2].to_owned()
+        let m = parts[parts.length() - 1].to_owned()
+        moon_tails.push(("\{t}::\{m}", "\{normalize_name(t)}::\{m}", t, m))
+      }
+    }
+  }
+
+  fn is_covered(rust_path : String) -> (Bool, String) {
+    let alias_keys = mapping_keys_for(rust_path)
+    for key in alias_keys {
+      if ignore_map.contains(key) {
+        return (true, "ignored")
+      }
+    }
+    for key in alias_keys {
+      match mapping.get(key) {
+        Some(mapped) if !mapped.is_empty() => {
+          for s in mapped {
+            if moon_syms.contains(s) {
+              return (true, "mapped")
+            }
+          }
+          return (false, "mapped-missing")
+        }
+        _ => ()
+      }
+    }
+    let last = last_segment(rust_path)
+    if moon_names.contains(last) ||
+      moon_norm_names.contains(normalize_name(last)) {
+      return (true, "name")
+    }
+    if rust_path.contains("::") {
+      let parts = rust_path.split("::").collect()
+      if parts.length() >= 2 {
+        let p_type = parts[parts.length() - 2].to_owned()
+        let p_method = parts[parts.length() - 1].to_owned()
+        let suffix2 = "\{p_type}::\{p_method}"
+        let n1 = normalize_name(p_type)
+        let suffix2n = "\{n1}::\{p_method}"
+        for tail in moon_tails {
+          let (raw_tail, norm_tail, moon_type, moon_method) = tail
+          if raw_tail == suffix2 || norm_tail == suffix2n {
+            return (true, "method-name")
+          }
+          if p_method == "new" &&
+            moon_type == moon_method &&
+            normalize_name(moon_type) == n1 {
+            return (true, "constructor-name")
+          }
+        }
+      }
+    }
+    (false, "missing")
+  }
+
+  let mapping_file_str = if @fs.exists(mapping_path) {
+    try {
+      let r_root = @path.Path(root).resolve()
+      let r_map = if @path.Path(mapping_path).is_absolute() {
+        @path.Path(mapping_path).normalize()
+      } else {
+        (r_root / @path.Path(mapping_path)).normalize()
+      }
+      r_map.relative(base=r_root).to_string()
+    } catch {
+      _ => mapping_path
+    }
+  } else {
+    mapping_path
+  }
+
+  let summary_totals : Map[String, ReportTotals] = Map([])
+  let crate_summaries : Map[String, Json] = Map([])
+
+  let labels = rapiers.keys().collect()
+  labels.sort_by(lex_compare)
+  for label in labels {
+    let rapier = rapiers.get(label).unwrap()
+    let missing_by_bucket : Map[String, Array[(String, String, String)]] = Map([])
+    let mut items_cnt = 0
+    let mut covered_cnt = 0
+    let mut missing_cnt = 0
+    for it in rapier.items {
+      if it.kind == "mod" {
+        continue
+      }
+      let (ok, how) = is_covered(it.path)
+      items_cnt += 1
+      if ok {
+        covered_cnt += 1
+        continue
+      }
+      missing_cnt += 1
+      let arr = match missing_by_bucket.get(it.bucket) {
+        Some(a) => a
+        None => {
+          let a : Array[(String, String, String)] = []
+          missing_by_bucket[it.bucket] = a
+          a
+        }
+      }
+      arr.push((it.path, it.kind, how))
+    }
+
+    let bucket_keys = missing_by_bucket.keys().collect()
+    bucket_keys.sort_by(lex_compare)
+    let mbb_obj : Map[String, Json] = Map([])
+    for b in bucket_keys {
+      let entries = missing_by_bucket.get(b).unwrap()
+      entries.sort_by((a, c) => {
+        let cmp_k = lex_compare(a.1, c.1)
+        if cmp_k != 0 {
+          cmp_k
+        } else {
+          lex_compare(a.0, c.0)
+        }
+      })
+      let arr_json : Array[Json] = []
+      for e in entries {
+        let eo : Map[String, Json] = Map([])
+        eo["kind"] = Json::string(e.1)
+        eo["match"] = Json::string(e.2)
+        eo["path"] = Json::string(e.0)
+        arr_json.push(Json::object(eo))
+      }
+      mbb_obj[b] = Json::array(arr_json)
+    }
+
+    let totals_obj : Map[String, Json] = Map([])
+    totals_obj["covered"] = Json::number(covered_cnt.to_double())
+    totals_obj["items"] = Json::number(items_cnt.to_double())
+    totals_obj["missing"] = Json::number(missing_cnt.to_double())
+
+    let crate_obj : Map[String, Json] = Map([])
+    crate_obj["missing_by_bucket"] = Json::object(mbb_obj)
+    crate_obj["totals"] = Json::object(totals_obj)
+
+    crate_summaries[label] = Json::object(crate_obj)
+    summary_totals[label] = {
+      items: items_cnt,
+      covered: covered_cnt,
+      missing: missing_cnt,
+    }
+  }
+
+  // Insert all top-level keys in sorted order for deterministic JSON.
+  let top_keys : Array[String] = [
+    "ignored_count", "mapped_count", "mapping_file",
+  ]
+  for label in labels {
+    top_keys.push(label)
+  }
+  top_keys.sort_by(lex_compare)
+
+  let out_obj : Map[String, Json] = Map([])
+  for k in top_keys {
+    match k {
+      "ignored_count" =>
+        out_obj[k] = Json::number(ignore_map.length().to_double())
+      "mapped_count" => out_obj[k] = Json::number(mapping.length().to_double())
+      "mapping_file" => out_obj[k] = Json::string(mapping_file_str)
+      other =>
+        match crate_summaries.get(other) {
+          Some(v) => out_obj[other] = v
+          None => ()
+        }
+    }
+  }
+
+  (Json::object(out_obj), summary_totals)
+}
+
+///|
+fn resolve_path(base : String, raw : String) -> String {
+  let p = @path.Path(raw)
+  let joined = if p.is_absolute() {
+    p.normalize()
+  } else {
+    (@path.Path(base) / p).normalize()
+  }
+  joined.resolve().to_string() catch {
+    _ => joined.to_string()
+  }
+}
+
+///|
+async fn run_audit(
+  root : String,
+  outdir : String,
+  rapier_ref : String,
+  mapping : String,
+  crates : Array[(String, String, String)],
+  features : String?,
+) -> Unit {
+  if !@fs.exists(rapier_ref) {
+    eprintln("error: rapier-reference not found at \{rapier_ref}")
+    @env.exit(2)
+  }
+  @fs.mkdir(outdir, recursive=true, allow_existing=true)
+
+  let rapier_surfaces : Map[String, RapierSurface] = Map([])
+  for item in crates {
+    let (pkg_name, crate_name, label) = item
+    let rustdoc_json = build_rustdoc_json(
+      rapier_ref, pkg_name, crate_name, features,
+    )
+    rapier_surfaces[label] = extract_rapier_pub_surface(
+      rustdoc_json, crate_name,
+    )
+  }
+
+  let moon_exports = extract_moon_exports(root)
+  let (rep_json, totals_map) = report_missing_multi(
+    root, rapier_surfaces, moon_exports, mapping,
+  )
+
+  let labels = rapier_surfaces.keys().collect()
+  labels.sort_by(lex_compare)
+  for label in labels {
+    let surface = rapier_surfaces.get(label).unwrap()
+    write_json(
+      (@path.Path(outdir) / @path.Path("\{label}_pub.json")).to_string(),
+      rapier_surface_to_json(surface),
+    )
+  }
+  write_json(
+    (@path.Path(outdir) / @path.Path("moon_exports.json")).to_string(),
+    moon_exports_to_json(moon_exports),
+  )
+  write_json(
+    (@path.Path(outdir) / @path.Path("report.json")).to_string(),
+    rep_json,
+  )
+
+  for label in labels {
+    let t = totals_map.get(label).unwrap()
+    eprintln(
+      "\{label}: items=\{t.items} covered=\{t.covered} missing=\{t.missing}",
+    )
+  }
+  eprintln("wrote: \{outdir}")
+}
+
+///|
+fn print_help() -> Unit {
+  println(
+    "Usage: moon run --target native tools/rapier_pub_audit.mbtx -- <SUBCOMMAND> [OPTIONS]",
+  )
+  println("")
+  println("Subcommands:")
+  println(
+    "  run                   Build rustdoc JSON + export MoonBit surface + write report",
+  )
+  println(
+    "  run-f64               Build rustdoc JSON for rapier2d-f64/rapier3d-f64 + write report",
+  )
+  println(
+    "  extract-moon-exports  Extract MoonBit exports JSON from a workspace root",
+  )
+  println("")
+  println("Options (run / run-f64):")
+  println("  --rapier-ref <PATH>   Path to rapier-reference checkout")
+  println("  --mapping <PATH>      Path to rapier_pub_mapping.toml")
+  println("  --outdir <PATH>       Output directory")
+  println("  --features <LIST>     Optional cargo features (comma-separated)")
+  println("")
+  println("Options (extract-moon-exports):")
+  println("  --root <PATH>         Root directory to scan (default: repo root)")
+  println("  --out <PATH>          Optional output file (defaults to stdout)")
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let cwd = @env.current_dir().unwrap_or(root)
+  let args = @env.args()
+  if args.length() < 2 {
+    print_help()
+    @env.exit(2)
+  }
+
+  let cmd = args[1]
+  if cmd == "-h" || cmd == "--help" {
+    print_help()
+    return
+  }
+
+  if cmd == "extract-moon-exports" {
+    let mut scan_root = root
+    let mut out_path : String? = None
+    let mut i = 2
+    while i < args.length() {
+      match args[i] {
+        "-h" | "--help" => {
+          print_help()
+          return
+        }
+        "--root" => {
+          if i + 1 >= args.length() {
+            eprintln("missing value for --root")
+            @env.exit(2)
+          }
+          scan_root = resolve_path(cwd, args[i + 1])
+          i += 2
+        }
+        "--out" => {
+          if i + 1 >= args.length() {
+            eprintln("missing value for --out")
+            @env.exit(2)
+          }
+          out_path = Some(resolve_path(cwd, args[i + 1]))
+          i += 2
+        }
+        other => {
+          eprintln("unknown argument: \{other}")
+          @env.exit(2)
+        }
+      }
+    }
+    let exports = extract_moon_exports(scan_root)
+    let j = moon_exports_to_json(exports)
+    match out_path {
+      Some(p) => write_json(p, j)
+      None => @stdio.stdout.text.write_string(j.stringify(indent=2) + "\n")
+    }
+    return
+  }
+
+  if cmd != "run" && cmd != "run-f64" {
+    eprintln("unknown command: \{cmd}")
+    print_help()
+    @env.exit(2)
+  }
+
+  let mut rapier_ref = (@path.Path(root) / @path.Path("rapier-reference")).to_string()
+  let mut mapping = (@path.Path(root) /
+  @path.Path("tools/rapier_pub_mapping.toml")).to_string()
+  let mut outdir = if cmd == "run-f64" {
+    (@path.Path(root) / @path.Path("_build/rapier_pub_audit_f64")).to_string()
+  } else {
+    (@path.Path(root) / @path.Path("_build/rapier_pub_audit")).to_string()
+  }
+  let mut features = ""
+
+  let mut i = 2
+  while i < args.length() {
+    match args[i] {
+      "-h" | "--help" => {
+        print_help()
+        return
+      }
+      "--rapier-ref" => {
+        if i + 1 >= args.length() {
+          eprintln("missing value for --rapier-ref")
+          @env.exit(2)
+        }
+        rapier_ref = resolve_path(cwd, args[i + 1])
+        i += 2
+      }
+      "--mapping" => {
+        if i + 1 >= args.length() {
+          eprintln("missing value for --mapping")
+          @env.exit(2)
+        }
+        mapping = resolve_path(cwd, args[i + 1])
+        i += 2
+      }
+      "--outdir" => {
+        if i + 1 >= args.length() {
+          eprintln("missing value for --outdir")
+          @env.exit(2)
+        }
+        outdir = resolve_path(cwd, args[i + 1])
+        i += 2
+      }
+      "--features" => {
+        if i + 1 >= args.length() {
+          eprintln("missing value for --features")
+          @env.exit(2)
+        }
+        features = args[i + 1]
+        i += 2
+      }
+      other => {
+        eprintln("unknown argument: \{other}")
+        @env.exit(2)
+      }
+    }
+  }
+
+  let feat_opt : String? = {
+    let trimmed = features.trim().to_owned()
+    if trimmed.is_empty() {
+      None
+    } else {
+      Some(trimmed)
+    }
+  }
+
+  let crates = if cmd == "run-f64" {
+    [
+      ("rapier2d-f64", "rapier2d_f64", "rapier2d_f64"),
+      ("rapier3d-f64", "rapier3d_f64", "rapier3d_f64"),
+    ]
+  } else {
+    [("rapier2d", "rapier2d", "rapier2d"), ("rapier3d", "rapier3d", "rapier3d")]
+  }
+
+  run_audit(root, outdir, rapier_ref, mapping, crates, feat_opt)
+}

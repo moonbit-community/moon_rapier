@@ -6,7 +6,7 @@ Scope baseline already complete: `rapier2d(dim2,f32)` + `rapier3d(dim3,f32)` def
 Status: Closed on 2026-03-31.
 
 This plan tracked optional parity slices outside default scope. Closure is now
-enforced by `tools/run_optional_feature_parity_gate.sh`, which runs:
+enforced by `moon run --target native tools/run_optional_feature_parity_gate.mbtx`, which runs:
 - optional-feature rustdoc pub audits (f32/f64 profiles),
 - and targeted semantic regression tests (`feature_flags`, `debug_render`,
   `snapshot_roundtrip`, `counters`, `serde`).
@@ -62,7 +62,7 @@ enforced by `tools/run_optional_feature_parity_gate.sh`, which runs:
 8. dev-only accessor cleanup
 
 ## Shared gates per slice
-- `python3 tools/rapier_pub_audit.py run` with feature-specific mode/report.
+- `moon run --target native tools/rapier_pub_audit.mbtx -- run` with feature-specific mode/report.
 - `moon check`
 - `moon test` (package-targeted + full suite where applicable)
 - Mapping file updates with zero unjustified ignores.

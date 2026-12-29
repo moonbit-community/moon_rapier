@@ -1,0 +1,226 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+async fn log_line(log_file : String, line : String) -> Unit {
+  let text = line + "\n"
+  @stdio.stdout.text.write_string(text)
+  @fs.write_text(log_file, text, append=true, create_mode=OpenOrCreate)
+}
+
+///|
+fn format_2dp(v : Double) -> String {
+  let neg = v < 0.0
+  let abs_v = if neg { -v } else { v }
+  let scaled = (abs_v * 100.0 + 0.5).to_int64()
+  let whole = scaled / 100L
+  let frac = scaled % 100L
+  let frac_str = if frac < 10L {
+    "0" + frac.to_string()
+  } else {
+    frac.to_string()
+  }
+  let sign = if neg { "-" } else { "" }
+  "\{sign}\{whole}.\{frac_str}"
+}
+
+///|
+fn parse_budget(
+  env_key : String,
+  default_val : Double,
+) -> (Double, String) raise {
+  match @env.get_env_var(env_key) {
+    Some(s) if !s.trim().is_empty() => {
+      let trimmed = s.trim().to_owned()
+      let val = @string.parse_double(trimmed)
+      (val, trimmed)
+    }
+    _ => (default_val, default_val.to_int().to_string())
+  }
+}
+
+///|
+async fn run_and_tee(
+  log_file : String,
+  cmd : String,
+  args : Array[String],
+) -> Int32 {
+  let (reader, writer) = @process.read_from_process()
+  let mut code = 0
+  @async.with_task_group(group => {
+    let proc = @process.spawn(
+      group,
+      cmd,
+      args,
+      stdin=Inherit,
+      stdout=Shared(writer),
+      stderr=Shared(writer),
+      accepted_exit_code=_ => true,
+    )
+    writer.close()
+    group.spawn_bg(() => {
+      defer reader.close()
+      while reader.read() is Some(chunk) {
+        @stdio.stdout.write(chunk)
+        @fs.write_binary(log_file, chunk, append=true, create_mode=OpenOrCreate)
+      }
+    })
+    code = proc.wait()
+  })
+  code
+}
+
+///|
+async fn run_file(
+  log_file : String,
+  profile_upper : String,
+  file : String,
+  filter : String,
+  scenario_budget_sec : Double,
+  scenario_budget_str : String,
+) -> Double {
+  log_line(log_file, "==> \{profile_upper} \{file} (\{filter})")
+  let start_ms = @async.now()
+  let code = run_and_tee(log_file, "moon", [
+    "test", "--frozen", "--release", "--target", "native", "--include-skipped", "-p",
+    "Milky2018/moon_rapier/rapier_full_parity", "-f", file, "-F", filter,
+  ])
+  let end_ms = @async.now()
+  let elapsed_sec = (end_ms - start_ms).to_double() / 1000.0
+  log_line(log_file, "real \{format_2dp(elapsed_sec)}")
+  if code != 0 {
+    @env.exit(code)
+  }
+  if elapsed_sec > scenario_budget_sec {
+    log_line(
+      log_file,
+      "Runtime budget exceeded for \{file}: real=\{format_2dp(elapsed_sec)}s, budget=\{scenario_budget_str}s",
+    )
+    @env.exit(1)
+  }
+  log_line(log_file, "")
+  elapsed_sec
+}
+
+///|
+fn main {
+  let log_dir = match @env.get_env_var("LOG_DIR") {
+    Some(s) if !s.is_empty() => s
+    _ => "_build"
+  }
+  @fs.mkdir(log_dir, recursive=true, allow_existing=true)
+  let log_file = (@path.Path(log_dir) / @path.Path("rapier_full_heavy_gate.log")).to_string()
+  @fs.write_text(log_file, "", create_mode=CreateOrTruncate)
+
+  let profile = match @env.get_env_var("RAPIER_FULL_PROFILE") {
+    Some(s) if !s.is_empty() => s
+    _ => "heavy"
+  }
+  let profile_upper = profile.to_upper()
+  if profile_upper != "MEDIUM" &&
+    profile_upper != "HEAVY" &&
+    profile_upper != "FULLSCALE" {
+    log_line(
+      log_file,
+      "Unsupported RAPIER_FULL_PROFILE='\{profile}'. Use medium|heavy|fullscale.",
+    )
+    @env.exit(1)
+  }
+
+  let (default_scenario, default_total) = match profile_upper {
+    "MEDIUM" => (90.0, 180.0)
+    "HEAVY" => (120.0, 300.0)
+    _ => (180.0, 360.0)
+  }
+  let (scenario_budget_sec, scenario_budget_str) = parse_budget(
+    "RAPIER_FULL_SCENARIO_BUDGET_SEC", default_scenario,
+  )
+  let (total_budget_sec, total_budget_str) = parse_budget(
+    "RAPIER_FULL_TOTAL_BUDGET_SEC", default_total,
+  )
+
+  let skip_warmup = @env.get_env_var("RAPIER_FULL_SKIP_WARMUP").unwrap_or("0") ==
+    "1"
+  if !skip_warmup {
+    log_line(
+      log_file, "==> WARMUP native release build (excluded from runtime budget)",
+    )
+    let code = run_and_tee(log_file, "moon", [
+      "build", "--frozen", "--release", "--target", "native", "rapier_full_parity",
+    ])
+    if code != 0 {
+      @env.exit(code)
+    }
+    log_line(log_file, "")
+  }
+
+  let mut total_real_sec = 0.0
+  if profile_upper == "HEAVY" {
+    total_real_sec += run_file(
+      log_file, profile_upper, "examples2d_s2d_pyramid_parity_test.mbt", "HEAVY examples2d/s2d_pyramid.rs*",
+      scenario_budget_sec, scenario_budget_str,
+    )
+    total_real_sec += run_file(
+      log_file, profile_upper, "examples3d_real_heightfield_parity_test.mbt", "HEAVY examples3d/heightfield3.rs*",
+      scenario_budget_sec, scenario_budget_str,
+    )
+    total_real_sec += run_file(
+      log_file, profile_upper, "examples3d_real_primitive_contacts_parity_test.mbt",
+      "HEAVY examples3d/debug_cylinder3.rs*", scenario_budget_sec, scenario_budget_str,
+    )
+    total_real_sec += run_file(
+      log_file, profile_upper, "examples3d_real_urdf_keva_voxels_parity_test.mbt",
+      "HEAVY examples3d/voxels3.rs*", scenario_budget_sec, scenario_budget_str,
+    )
+  }
+
+  total_real_sec += run_file(
+    log_file,
+    profile_upper,
+    "examples3d_trimesh_parity_test.mbt",
+    "\{profile_upper} examples3d/trimesh3.rs*",
+    scenario_budget_sec,
+    scenario_budget_str,
+  )
+  total_real_sec += run_file(
+    log_file,
+    profile_upper,
+    "examples3d_worlds_parity_test.mbt",
+    "\{profile_upper} examples3d/domino3.rs*",
+    scenario_budget_sec,
+    scenario_budget_str,
+  )
+
+  if total_real_sec > total_budget_sec {
+    log_line(
+      log_file,
+      "Total runtime budget exceeded: total=\{format_2dp(total_real_sec)}s, budget=\{total_budget_str}s",
+    )
+    @env.exit(1)
+  }
+
+  log_line(log_file, "\{profile_upper}_GATE_DONE")
+}

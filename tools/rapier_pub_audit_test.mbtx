@@ -1,0 +1,142 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+/// Minimal regression tests for tools/rapier_pub_audit.mbtx parsing.
+///
+/// Run:
+///   moon run --target native tools/rapier_pub_audit_test.mbtx
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut cur = @path.Path(start)
+  for _ in 0..<16 {
+    if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+      return cur.to_string()
+    }
+    let parent = cur.dirname()
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  start
+}
+
+///|
+async fn assert_symbol(
+  syms : @hashset.HashSet[String],
+  expected : String,
+  msg : String,
+) -> Unit {
+  if !syms.contains(expected) {
+    @stdio.stderr.text.write_string("AssertionError: \{msg}\n")
+    @env.exit(1)
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let td = @fs.tmpdir(prefix="rapier_pub_audit_test_")
+  defer @fs.remove(td, recursive=true, allow_missing=true)
+
+  let data_dir = (@path.Path(td) / @path.Path("data")).to_string()
+  @fs.mkdir(data_dir, recursive=true, allow_existing=true)
+
+  let mbti =
+    #|// Generated using `moon info`, DON'T EDIT IT
+    #|package "Milky2018/moon_rapier/data"
+    #|
+    #|pub struct Arena[T] {
+    #|  items : Array[Int]
+    #|}
+    #|pub fn[T] Arena::capacity(Self[T]) -> Int
+    #|type ArenaEntry[T]
+    #|
+    #|pub(open) trait HasModifiedFlag {
+    #|  has_modified_flag(Self) -> Bool
+    #|  set_modified_flag(Self) -> Unit
+    #|}
+    #|
+    #|pub const ActiveEvents::COLLISION_EVENTS : Int
+    #|
+    #|pub using @core {type Vec2 as AliasVec2}
+    #|
+  @fs.write_text(
+    (@path.Path(data_dir) / @path.Path("pkg.generated.mbti")).to_string(),
+    mbti,
+    create_mode=CreateOrTruncate,
+  )
+
+  let res = @process.run(
+    "moon",
+    [
+      "run", "--target", "native", "tools/rapier_pub_audit.mbtx", "--", "extract-moon-exports",
+      "--root", td,
+    ],
+    cwd=root,
+    stdout=Collect,
+    stderr=Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    @stdio.stderr.text.write_string(
+      "rapier_pub_audit.mbtx failed with exit code \{res.exit_code}\n",
+    )
+    @env.exit(res.exit_code)
+  }
+
+  let parsed = @json.parse(res.stdout_text())
+  let syms : @hashset.HashSet[String] = @hashset.HashSet([])
+  guard parsed is Object(obj) && obj.get("exports") is Some(Array(exports)) else {
+    fail("unexpected JSON output from rapier_pub_audit.mbtx")
+  }
+  for item in exports {
+    if item is Object(e) && e.get("symbol") is Some(String(sym)) {
+      syms.insert(sym)
+    }
+  }
+
+  assert_symbol(
+    syms, "Milky2018/moon_rapier/data::Arena::capacity", "generic fn parsing failed (Arena::capacity)",
+  )
+  assert_symbol(
+    syms, "Milky2018/moon_rapier/data::ArenaEntry", "abstract type parsing failed (ArenaEntry)",
+  )
+  assert_symbol(
+    syms, "Milky2018/moon_rapier/data::HasModifiedFlag::has_modified_flag", "trait method parsing failed (HasModifiedFlag::has_modified_flag)",
+  )
+  assert_symbol(
+    syms, "Milky2018/moon_rapier/data::ActiveEvents::COLLISION_EVENTS", "associated const parsing failed (ActiveEvents::COLLISION_EVENTS)",
+  )
+  assert_symbol(
+    syms, "Milky2018/moon_rapier/data::AliasVec2", "pub using type alias parsing failed (AliasVec2)",
+  )
+
+  println("ok")
+}

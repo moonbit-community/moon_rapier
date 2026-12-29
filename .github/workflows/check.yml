@@ -44,7 +44,7 @@ jobs:
 
       - name: Moon test
         run: |
-          tools/run_ci_tests.sh
+          moon run --target native tools/run_ci_tests.mbtx
 
       - name: Moon build (release)
         run: |
@@ -74,7 +74,7 @@ jobs:
 
       - name: Run parity gate
         run: |
-          tools/run_pub_parity_gate.sh
+          moon run --target native tools/run_pub_parity_gate.mbtx
 
   optional-feature-gate:
     name: Optional feature parity gate
@@ -100,4 +100,4 @@ jobs:
 
       - name: Run optional feature parity gate
         run: |
-          tools/run_optional_feature_parity_gate.sh
+          moon run --target native tools/run_optional_feature_parity_gate.mbtx
