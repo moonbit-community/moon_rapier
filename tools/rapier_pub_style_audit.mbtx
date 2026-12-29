@@ -1,0 +1,488 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut cur = @path.Path(start)
+  for _ in 0..<16 {
+    if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+      return cur.to_string()
+    }
+    let parent = cur.dirname()
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  start
+}
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  if text.is_empty() {
+    return []
+  }
+  let lines : Array[String] = []
+  let trimmed = match text.strip_suffix("\n") {
+    Some(s) => s
+    None => text.to_string_view()
+  }
+  for raw in trimmed.split("\n") {
+    lines.push(raw.trim_end(chars="\r").to_owned())
+  }
+  lines
+}
+
+///|
+fn extract_quoted_strings(s : StringView) -> Array[String] {
+  let res : Array[String] = []
+  let chars = s.to_array()
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '"' {
+      i += 1
+      let sb = StringBuilder()
+      while i < chars.length() && chars[i] != '"' {
+        sb.write_char(chars[i])
+        i += 1
+      }
+      if i < chars.length() && chars[i] == '"' {
+        res.push(sb.to_string())
+        i += 1
+      }
+    } else {
+      i += 1
+    }
+  }
+  res
+}
+
+///|
+fn parse_single_quoted_value(s : StringView) -> String? {
+  let t = s.trim()
+  match t.strip_prefix("\"") {
+    Some(rest) =>
+      match rest.strip_suffix("\"") {
+        Some(inner) =>
+          if inner.contains_char('"') {
+            None
+          } else {
+            Some(inner.to_owned())
+          }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn parse_kv_line(s : StringView) -> (String, StringView)? {
+  match s.strip_prefix("\"") {
+    Some(rest) =>
+      match rest.split_once("\"") {
+        Some((key, after_key)) => {
+          if key.is_empty() {
+            return None
+          }
+          let trimmed = after_key.trim_start(chars=" \t")
+          match trimmed.strip_prefix("=") {
+            Some(val_part) => {
+              let val = val_part.trim()
+              if val.is_empty() {
+                None
+              } else {
+                Some((key.to_owned(), val))
+              }
+            }
+            None => None
+          }
+        }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+async fn parse_mapping_toml(
+  path : String,
+) -> (Map[String, Array[String]], Map[String, String]) {
+  let mut table : String? = None
+  let mapping : Map[String, Array[String]] = Map([])
+  let ignore_map : Map[String, String] = Map([])
+
+  if !@fs.exists(path) {
+    return (mapping, ignore_map)
+  }
+
+  let lines = split_lines(@fs.read_text(path))
+  for idx, line in lines {
+    let ln = idx + 1
+    let s = line.trim()
+    if s.is_empty() || s.has_prefix("#") {
+      continue
+    }
+    if s.has_prefix("[") && s.has_suffix("]") {
+      let inner = s.strip_prefix("[").unwrap().strip_suffix("]").unwrap()
+      table = Some(inner.trim().to_owned())
+      continue
+    }
+    match (parse_kv_line(s), table) {
+      (Some((key, val)), Some("ignore")) =>
+        match parse_single_quoted_value(val) {
+          Some(reason) => ignore_map[key] = reason
+          None => fail("\{path}:\{ln}: ignore values must be quoted strings")
+        }
+      (Some((key, val)), Some("map")) =>
+        if val.has_prefix("[") {
+          mapping[key] = extract_quoted_strings(val)
+        } else {
+          match parse_single_quoted_value(val) {
+            Some(v) =>
+              if v.is_empty() {
+                fail(
+                  "\{path}:\{ln}: map values must be quoted string or string array",
+                )
+              } else {
+                mapping[key] = [v]
+              }
+            None =>
+              fail(
+                "\{path}:\{ln}: map values must be quoted string or string array",
+              )
+          }
+        }
+      _ => fail("\{path}:\{ln}: unsupported TOML line: \{line}")
+    }
+  }
+  (mapping, ignore_map)
+}
+
+///|
+fn bucket_for(path : String) -> String {
+  let segs = path.split("::").collect()
+  if segs.length() >= 2 {
+    match segs[1].to_owned() {
+      "control"
+      | "counters"
+      | "data"
+      | "dynamics"
+      | "geometry"
+      | "pipeline"
+      | "utils"
+      | "math"
+      | "prelude" as b => return b
+      _ => ()
+    }
+  }
+  "lib"
+}
+
+///|
+fn leaf(path : String) -> String {
+  let segs = path.split("::").collect()
+  if segs.is_empty() {
+    path
+  } else {
+    segs[segs.length() - 1].to_owned()
+  }
+}
+
+///|
+fn normalize_leaf(name : String) -> String {
+  let mut name2 = name.replace_all(old="3DReal", new="")
+  match name2.strip_suffix("3D") {
+    Some(s) => name2 = s.to_owned()
+    None => ()
+  }
+  match name2.strip_suffix("2D") {
+    Some(s) => name2 = s.to_owned()
+    None => ()
+  }
+  match name2.strip_suffix("3") {
+    Some(s) => name2 = s.to_owned()
+    None => ()
+  }
+  match name2.strip_suffix("2") {
+    Some(s) => name2 = s.to_owned()
+    None => ()
+  }
+  name2
+}
+
+///|
+fn is_upper_ascii(s : String) -> Bool {
+  let mut has_cased = false
+  for c in s {
+    if c >= 'a' && c <= 'z' {
+      return false
+    }
+    if c >= 'A' && c <= 'Z' {
+      has_cased = true
+    }
+  }
+  has_cased
+}
+
+///|
+fn classify_leaf_pair(rapier_leaf : String, moon_leaf : String) -> String {
+  if rapier_leaf == moon_leaf {
+    return "exact"
+  }
+  if rapier_leaf == "test" && moon_leaf == "passes" {
+    return "keyword_alias"
+  }
+  if rapier_leaf == "resume" &&
+    (moon_leaf == "resume_" || moon_leaf == "resume_timer") {
+    return "keyword_alias"
+  }
+  if is_upper_ascii(rapier_leaf) &&
+    moon_leaf.to_lower() == rapier_leaf.to_lower() {
+    return "const_case_alias"
+  }
+  if normalize_leaf(rapier_leaf) == normalize_leaf(moon_leaf) {
+    return "dimension_suffix_alias"
+  }
+  if rapier_leaf.to_lower() == moon_leaf.to_lower() {
+    return "case_alias"
+  }
+  if rapier_leaf.replace_all(old="_", new="").to_lower() ==
+    moon_leaf.replace_all(old="_", new="").to_lower() {
+    return "spelling_alias"
+  }
+  "renamed"
+}
+
+///|
+fn class_rank(cls : String) -> Int32 {
+  match cls {
+    "exact" => 0
+    "const_case_alias" => 1
+    "case_alias" => 2
+    "spelling_alias" => 3
+    "dimension_suffix_alias" => 4
+    "keyword_alias" => 5
+    _ => 6
+  }
+}
+
+///|
+fn best_class_for_mapping(
+  rapier_path : String,
+  moon_symbols : Array[String],
+) -> (String, String) {
+  let rapier_leaf = leaf(rapier_path)
+  let mut best_cls = "renamed"
+  let mut best_sym = if moon_symbols.is_empty() { "" } else { moon_symbols[0] }
+  for sym in moon_symbols {
+    let cls = classify_leaf_pair(rapier_leaf, leaf(sym))
+    if class_rank(cls) < class_rank(best_cls) {
+      best_cls = cls
+      best_sym = sym
+    }
+  }
+  (best_cls, best_sym)
+}
+
+///|
+fn inc_counter(counts : Map[String, Int32], key : String) -> Unit {
+  counts[key] = counts.get(key).unwrap_or(0) + 1
+}
+
+///|
+fn lex_compare(a : String, b : String) -> Int32 {
+  let len = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<len {
+    let ca = a.code_unit_at(i)
+    let cb = b.code_unit_at(i)
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+  }
+  a.length().compare(b.length())
+}
+
+///|
+fn sorted_int_map_json(m : Map[String, Int32]) -> Json {
+  let keys = m.keys().collect()
+  keys.sort_by(lex_compare)
+  let obj : Map[String, Json] = Map([])
+  for k in keys {
+    obj[k] = Json::number(m.get(k).unwrap().to_double())
+  }
+  Json::object(obj)
+}
+
+///|
+async fn build_style_report(
+  root : String,
+  mapping_path : String,
+) -> (Json, Map[String, Int32]) {
+  let (mapping, _) = parse_mapping_toml(mapping_path)
+  let totals : Map[String, Int32] = Map([])
+  let by_bucket_counts : Map[String, Map[String, Int32]] = Map([])
+  let by_bucket_samples : Map[String, Array[Json]] = Map([])
+
+  let keys = mapping.keys().collect()
+  keys.sort_by(lex_compare)
+  for rapier_path in keys {
+    if !rapier_path.has_prefix("rapier2d::") &&
+      !rapier_path.has_prefix("rapier3d::") {
+      continue
+    }
+    let moon_symbols = mapping.get(rapier_path).unwrap()
+    let bucket = bucket_for(rapier_path)
+    let (cls, best_sym) = best_class_for_mapping(rapier_path, moon_symbols)
+    inc_counter(totals, cls)
+    inc_counter(totals, "entries")
+    let b_counts = match by_bucket_counts.get(bucket) {
+      Some(c) => c
+      None => {
+        let c : Map[String, Int32] = Map([])
+        by_bucket_counts[bucket] = c
+        c
+      }
+    }
+    inc_counter(b_counts, cls)
+    inc_counter(b_counts, "entries")
+    let samples = match by_bucket_samples.get(bucket) {
+      Some(s) => s
+      None => {
+        let s : Array[Json] = []
+        by_bucket_samples[bucket] = s
+        s
+      }
+    }
+    if cls != "exact" && samples.length() < 30 {
+      let sample_obj : Map[String, Json] = Map([])
+      sample_obj["class"] = Json::string(cls)
+      sample_obj["moon"] = Json::string(best_sym)
+      sample_obj["rapier"] = Json::string(rapier_path)
+      samples.push(Json::object(sample_obj))
+    }
+  }
+
+  let bucket_names = by_bucket_counts.keys().collect()
+  bucket_names.sort_by(lex_compare)
+  let buckets_obj : Map[String, Json] = Map([])
+  for bucket in bucket_names {
+    let b_obj : Map[String, Json] = Map([])
+    b_obj["counts"] = sorted_int_map_json(by_bucket_counts.get(bucket).unwrap())
+    b_obj["samples"] = Json::array(by_bucket_samples.get(bucket).unwrap_or([]))
+    buckets_obj[bucket] = Json::object(b_obj)
+  }
+
+  let mapping_rel = try {
+    let resolved_root = @path.Path(root).resolve()
+    let resolved_mapping = if @path.Path(mapping_path).is_absolute() {
+      @path.Path(mapping_path).normalize()
+    } else {
+      (resolved_root / @path.Path(mapping_path)).normalize()
+    }
+    resolved_mapping.relative(base=resolved_root).to_string()
+  } catch {
+    _ => mapping_path
+  }
+
+  let report : Map[String, Json] = Map([])
+  report["buckets"] = Json::object(buckets_obj)
+  report["mapping_file"] = Json::string(mapping_rel)
+  report["totals"] = sorted_int_map_json(totals)
+  (Json::object(report), totals)
+}
+
+///|
+fn print_help() -> Unit {
+  println(
+    "Usage: moon run --target native tools/rapier_pub_style_audit.mbtx -- run [--mapping <PATH>]",
+  )
+  println("")
+  println("Rapier pub style-alignment audit")
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let default_mapping = (@path.Path(root) /
+  @path.Path("tools/rapier_pub_mapping.toml")).to_string()
+  let mut cmd : String? = None
+  let mut mapping_path = default_mapping
+
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "-h" | "--help" => {
+        print_help()
+        return
+      }
+      "--mapping" => {
+        if i + 1 >= args.length() {
+          @stdio.stderr.text.write_string("missing value for --mapping\n")
+          @env.exit(2)
+        }
+        mapping_path = args[i + 1]
+        i += 2
+      }
+      arg if !arg.has_prefix("-") && cmd is None => {
+        cmd = Some(arg)
+        i += 1
+      }
+      other => {
+        @stdio.stderr.text.write_string("unknown argument: \{other}\n")
+        @env.exit(2)
+      }
+    }
+  }
+
+  match cmd {
+    Some("run") => {
+      let (report, totals) = build_style_report(root, mapping_path)
+      let outdir = (@path.Path(root) / @path.Path("_build/rapier_pub_audit")).to_string()
+      let outfile = (@path.Path(outdir) / @path.Path("style_report.json")).to_string()
+      @fs.mkdir(outdir, recursive=true, allow_existing=true)
+      @fs.write_text(
+        outfile,
+        report.stringify(indent=2) + "\n",
+        create_mode=CreateOrTruncate,
+      )
+      println("mapped entries: \{totals.get("entries").unwrap_or(0)}")
+      let keys = totals.keys().collect()
+      keys.sort_by(lex_compare)
+      for k in keys {
+        if k == "entries" {
+          continue
+        }
+        println("\{k}: \{totals.get(k).unwrap()}")
+      }
+      println("wrote: \{outfile}")
+    }
+    _ => {
+      @stdio.stderr.text.write_string("error: expected command 'run'\n")
+      print_help()
+      @env.exit(2)
+    }
+  }
+}

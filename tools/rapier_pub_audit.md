@@ -11,12 +11,12 @@ This repository tracks semantic parity with Rapier by:
 - A local checkout of `rapier-reference/` at the repository root (this folder is gitignored).
 - Rust toolchain available (`cargo`, `rustc`). The audit is pinned by `rust-toolchain.toml` because
   Rapier v0.32.0's `simd-nightly` dependency chain is sensitive to portable-simd API changes.
-- Python 3.
+- MoonBit toolchain (`moon`).
 
 ## Run
 
 ```bash
-python3 tools/rapier_pub_audit.py run
+moon run --target native tools/rapier_pub_audit.mbtx -- run
 ```
 
 Outputs are written under:

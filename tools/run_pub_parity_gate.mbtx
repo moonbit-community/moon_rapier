@@ -1,0 +1,222 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut cur = @path.Path(start)
+  for _ in 0..<16 {
+    if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+      return cur.to_string()
+    }
+    let parent = cur.dirname()
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  start
+}
+
+///|
+async fn run_cmd(cwd : String, cmd : String, args : Array[String]) -> Unit {
+  let res = @process.run(
+    cmd,
+    args,
+    cwd~,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    @env.exit(res.exit_code)
+  }
+}
+
+///|
+fn json_int(
+  obj : Map[String, Json],
+  key : String,
+  default_val? : Int32,
+) -> Int32 raise {
+  match obj.get(key) {
+    Some(Number(n, ..)) => n.to_int()
+    None =>
+      match default_val {
+        Some(v) => v
+        None => fail("missing integer field: \{key}")
+      }
+    _ => fail("expected integer field: \{key}")
+  }
+}
+
+///|
+async fn validate_audit_outputs(root : String) -> Unit {
+  let report_path = (@path.Path(root) /
+  @path.Path("_build/rapier_pub_audit/report.json")).to_string()
+  let style_path = (@path.Path(root) /
+  @path.Path("_build/rapier_pub_audit/style_report.json")).to_string()
+  let report = @json.parse(@fs.read_text(report_path))
+  let style = @json.parse(@fs.read_text(style_path))
+
+  guard report is Object(report_obj) else {
+    fail("report.json must be a JSON object")
+  }
+  for crate_name in ["rapier2d", "rapier3d"] {
+    guard report_obj.get(crate_name) is Some(Object(crate_obj)) &&
+      crate_obj.get("totals") is Some(Object(totals)) else {
+      fail("\{crate_name} totals missing in report.json")
+    }
+    let items = json_int(totals, "items")
+    let covered = json_int(totals, "covered")
+    let missing = json_int(totals, "missing")
+    if missing != 0 {
+      @stdio.stderr.text.write_string(
+        "\{crate_name} parity missing items: \{missing}\n",
+      )
+      @env.exit(1)
+    }
+    println(
+      "\{crate_name}: items=\{items} covered=\{covered} missing=\{missing}",
+    )
+  }
+
+  let renamed = match style {
+    Object(style_obj) =>
+      match style_obj.get("totals") {
+        Some(Object(totals)) => json_int(totals, "renamed", default_val=0)
+        _ => 0
+      }
+    _ => fail("style_report.json must be a JSON object")
+  }
+  if renamed != 0 {
+    @stdio.stderr.text.write_string(
+      "style parity has renamed entries: \{renamed}\n",
+    )
+    @env.exit(1)
+  }
+  println("style parity: renamed=\{renamed}")
+}
+
+///|
+fn parse_total_tests(output : String) -> Int32? {
+  let mut last : Int32? = None
+  for raw_line in output.split("\n") {
+    let line = raw_line.trim_end(chars="\r")
+    match line.strip_prefix("Total tests:") {
+      Some(rest) => {
+        let trimmed = rest.trim_start(chars=" \t")
+        let num_str = match trimmed.split_once(",") {
+          Some((before, _)) => before.trim()
+          None => trimmed.trim()
+        }
+        try @string.parse_int(num_str) catch {
+          _ => ()
+        } noraise {
+          n => last = Some(n)
+        }
+      }
+      None => ()
+    }
+  }
+  last
+}
+
+///|
+async fn run_nonempty_test(root : String, file : String) -> Unit {
+  let (reader, writer) = @process.read_from_process()
+  let buf = StringBuilder()
+  let mut code = 0
+  @async.with_task_group(group => {
+    let proc = @process.spawn(
+      group,
+      "moon",
+      ["test", "--frozen", "rapier_full_parity/\{file}"],
+      cwd=root,
+      stdin=Inherit,
+      stdout=Shared(writer),
+      stderr=Shared(writer),
+      accepted_exit_code=_ => true,
+    )
+    writer.close()
+    group.spawn_bg(() => {
+      defer reader.close()
+      while reader.text.read() is Some(chunk) {
+        @stdio.stdout.text.write_string(chunk)
+        buf.write_string(chunk)
+      }
+    })
+    code = proc.wait()
+  })
+  if code != 0 {
+    @env.exit(code)
+  }
+  match parse_total_tests(buf.to_string()) {
+    None => {
+      println("[parity-gate] failed to parse test summary for \{file}")
+      @env.exit(1)
+    }
+    Some(total) =>
+      if total == 0 {
+        println("[parity-gate] expected non-zero tests for \{file}")
+        @env.exit(1)
+      }
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let rapier_ref = (@path.Path(root) / @path.Path("rapier-reference")).to_string()
+  if !@fs.exists(rapier_ref) {
+    println("[parity-gate] rapier-reference missing; cloning Rapier v0.32.0")
+    run_cmd(root, "git", [
+      "clone", "--depth", "1", "--branch", "v0.32.0", "https://github.com/dimforge/rapier.git",
+      rapier_ref,
+    ])
+  }
+
+  println("[parity-gate] run pub audit (rapier2d + rapier3d default features)")
+  run_cmd(root, "moon", [
+    "run", "--target", "native", "tools/rapier_pub_audit.mbtx", "--", "run",
+  ])
+
+  println("[parity-gate] run pub style audit")
+  run_cmd(root, "moon", [
+    "run", "--target", "native", "tools/rapier_pub_style_audit.mbtx", "--", "run",
+  ])
+
+  println("[parity-gate] validate audit outputs")
+  validate_audit_outputs(root)
+
+  println("[parity-gate] run representative 2D/3D parity tests")
+  run_nonempty_test(root, "examples2d_parity_test.mbt")
+  run_nonempty_test(root, "examples3d_basics_parity_test.mbt")
+
+  println("[parity-gate] success")
+}

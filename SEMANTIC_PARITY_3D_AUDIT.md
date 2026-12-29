@@ -10,7 +10,7 @@ This document is the starting checklist for “3D semantic parity” work that g
 
 ## Current Baseline (as of this audit)
 
-- `python3 tools/rapier_pub_audit.py run`
+- `moon run --target native tools/rapier_pub_audit.mbtx -- run`
   - `rapier2d`: `missing=0` (default features)
   - `rapier3d`: `missing=0` (default features)
 - `moon test --frozen`: all tests passing.
@@ -54,7 +54,7 @@ This document is the starting checklist for “3D semantic parity” work that g
 ## How to run
 
 ```bash
-python3 tools/rapier_pub_audit.py run
+moon run --target native tools/rapier_pub_audit.mbtx -- run
 moon test --frozen
 moon test -p pipeline -f physics_pipeline3d_real_test.mbt
 ```

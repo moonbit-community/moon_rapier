@@ -1,0 +1,70 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut cur = @path.Path(start)
+  for _ in 0..<16 {
+    if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+      return cur.to_string()
+    }
+    let parent = cur.dirname()
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  start
+}
+
+///|
+async fn run_cmd(cwd : String, cmd : String, args : Array[String]) -> Unit {
+  let res = @process.run(
+    cmd,
+    args,
+    cwd~,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    @env.exit(res.exit_code)
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  // Run all package tests except rapier_full to avoid default parity-test execution.
+  run_cmd(root, "moon", [
+    "test", "--frozen", "-p", "collision", "-p", "control", "-p", "core", "-p", "counters",
+    "-p", "data", "-p", "dynamics", "-p", "pipeline", "-p", "rapier3d", "-p", "testbed",
+    "-p", "urdf", "-p", "utils",
+  ])
+  // Run remaining non-parity tests in rapier_full.
+  run_cmd(root, "moon", [
+    "test", "--frozen", "-p", "Milky2018/moon_rapier/rapier_full",
+  ])
+}

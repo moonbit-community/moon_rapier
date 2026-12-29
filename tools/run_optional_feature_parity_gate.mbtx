@@ -1,0 +1,171 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+// Copyright 2025 International Digital Economy Academy
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+async fn find_repo_root() -> String {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut cur = @path.Path(start)
+  for _ in 0..<16 {
+    if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+      return cur.to_string()
+    }
+    let parent = cur.dirname()
+    if parent == cur {
+      break
+    }
+    cur = parent
+  }
+  start
+}
+
+///|
+async fn run_cmd(cwd : String, cmd : String, args : Array[String]) -> Unit {
+  let res = @process.run(
+    cmd,
+    args,
+    cwd~,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    @env.exit(res.exit_code)
+  }
+}
+
+///|
+fn json_int(obj : Map[String, Json], key : String) -> Int32 raise {
+  match obj.get(key) {
+    Some(Number(n, ..)) => n.to_int()
+    _ => fail("missing integer field: \{key}")
+  }
+}
+
+///|
+async fn validate_report(report_path : String, crates : Array[String]) -> Unit {
+  let report = @json.parse(@fs.read_text(report_path))
+  guard report is Object(report_obj) else {
+    fail("report must be a JSON object: \{report_path}")
+  }
+  for crate_name in crates {
+    guard report_obj.get(crate_name) is Some(Object(crate_obj)) &&
+      crate_obj.get("totals") is Some(Object(totals)) else {
+      fail("\{crate_name} totals missing in \{report_path}")
+    }
+    let items = json_int(totals, "items")
+    let covered = json_int(totals, "covered")
+    let missing = json_int(totals, "missing")
+    if missing != 0 {
+      @stdio.stderr.text.write_string(
+        "\{crate_name} optional parity missing items: \{missing}\n",
+      )
+      @env.exit(1)
+    }
+    println(
+      "\{crate_name}: items=\{items} covered=\{covered} missing=\{missing}",
+    )
+  }
+}
+
+///|
+async fn run_audit_profile(
+  root : String,
+  name : String,
+  mode : String,
+  features : String,
+  outdir : String,
+  crates : Array[String],
+) -> Unit {
+  println(
+    "[optional-gate] audit profile=\{name} mode=\{mode} features=\{features}",
+  )
+  run_cmd(root, "moon", [
+    "run", "--target", "native", "tools/rapier_pub_audit.mbtx", "--", mode, "--features",
+    features, "--outdir", outdir,
+  ])
+  let report_path = (@path.Path(root) /
+  @path.Path(outdir) /
+  @path.Path("report.json")).to_string()
+  validate_report(report_path, crates)
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let rapier_ref = (@path.Path(root) / @path.Path("rapier-reference")).to_string()
+  if !@fs.exists(rapier_ref) {
+    println("[optional-gate] rapier-reference missing; cloning Rapier v0.32.0")
+    run_cmd(root, "git", [
+      "clone", "--depth", "1", "--branch", "v0.32.0", "https://github.com/dimforge/rapier.git",
+      rapier_ref,
+    ])
+  }
+
+  // NOTE: Rapier/Parry forbids enabling SIMD and enhanced-determinism together.
+  run_audit_profile(
+    root,
+    "f32-simd-stable",
+    "run",
+    "parallel,serde-serialize,debug-render,profiler,simd-stable",
+    "_build/rapier_pub_audit_opt_simd_stable",
+    ["rapier2d", "rapier3d"],
+  )
+  run_audit_profile(
+    root,
+    "f32-simd-nightly",
+    "run",
+    "parallel,serde-serialize,debug-render,profiler,simd-nightly",
+    "_build/rapier_pub_audit_opt_simd_nightly",
+    ["rapier2d", "rapier3d"],
+  )
+  run_audit_profile(
+    root,
+    "f32-enhanced-determinism",
+    "run",
+    "parallel,serde-serialize,debug-render,profiler,enhanced-determinism",
+    "_build/rapier_pub_audit_opt_enhanced_determinism",
+    ["rapier2d", "rapier3d"],
+  )
+  run_audit_profile(
+    root,
+    "f64-enhanced-determinism",
+    "run-f64",
+    "parallel,serde-serialize,debug-render,profiler,enhanced-determinism",
+    "_build/rapier_pub_audit_f64_opt_enhanced_determinism",
+    ["rapier2d_f64", "rapier3d_f64"],
+  )
+
+  println("[optional-gate] run targeted semantic parity tests")
+  for
+    test_file in [
+      "pipeline/feature_flags_test.mbt", "pipeline/debug_render_pipeline_test.mbt",
+      "pipeline/snapshot_roundtrip_test.mbt", "counters/counters_test.mbt", "utils/serde_test.mbt",
+    ] {
+    run_cmd(root, "moon", ["test", "--frozen", test_file])
+  }
+
+  println("[optional-gate] success")
+}

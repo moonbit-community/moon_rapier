@@ -16,9 +16,9 @@ This document defines the current runtime profiles for selected parity tests in 
 - Default profile (fast):
   - `moon test --frozen --release --target native -p Milky2018/moon_rapier/rapier_full_parity`
 - Tiered profile gate (opt-in):
-  - `tools/run_rapier_full_heavy_gate.sh` (defaults to `RAPIER_FULL_PROFILE=heavy`)
-  - `RAPIER_FULL_PROFILE=medium tools/run_rapier_full_heavy_gate.sh`
-  - `RAPIER_FULL_PROFILE=fullscale tools/run_rapier_full_heavy_gate.sh`
+  - `moon run --target native tools/run_rapier_full_heavy_gate.mbtx` (defaults to `RAPIER_FULL_PROFILE=heavy`)
+  - `RAPIER_FULL_PROFILE=medium moon run --target native tools/run_rapier_full_heavy_gate.mbtx`
+  - `RAPIER_FULL_PROFILE=fullscale moon run --target native tools/run_rapier_full_heavy_gate.mbtx`
   - The script executes skipped tests prefixed with `MEDIUM`/`HEAVY`/`FULLSCALE` using `--include-skipped`.
   - Runtime budgets are enforced by profile:
     - `MEDIUM`: per-scenario `<= 90s`, total `<= 180s`
@@ -52,11 +52,11 @@ This document defines the current runtime profiles for selected parity tests in 
 
 - Pull requests:
   - `moon check --frozen`
-  - `tools/run_ci_tests.sh` (does not run `rapier_full_parity` by default)
-  - `tools/run_rapier_full_heavy_gate.sh` (default `HEAVY`)
+  - `moon run --target native tools/run_ci_tests.mbtx` (does not run `rapier_full_parity` by default)
+  - `moon run --target native tools/run_rapier_full_heavy_gate.mbtx` (default `HEAVY`)
 - Nightly:
-  - `RAPIER_FULL_PROFILE=medium tools/run_rapier_full_heavy_gate.sh`
+  - `RAPIER_FULL_PROFILE=medium moon run --target native tools/run_rapier_full_heavy_gate.mbtx`
 - Weekly:
-  - `RAPIER_FULL_PROFILE=fullscale tools/run_rapier_full_heavy_gate.sh`
+  - `RAPIER_FULL_PROFILE=fullscale moon run --target native tools/run_rapier_full_heavy_gate.mbtx`
 
 This keeps PR feedback fast while continuously validating stronger scene scales.

@@ -5,12 +5,12 @@
 - Epic: `moon_rapier-gap-file-by-file-20260213`
 - Reference: `rapier-reference/src/**/*.rs` (118 files)
 - In-scope parity baseline: `rapier2d/rapier3d v0.32.0 default features`
-- Optional-feature follow-up: closed by `tools/run_optional_feature_parity_gate.sh`
+- Optional-feature follow-up: closed by `moon run --target native tools/run_optional_feature_parity_gate.mbtx`
 
 ## Baseline Evidence
 
-- `python3 tools/rapier_pub_audit.py run` -> `rapier2d 1834/1834`, `rapier3d 1956/1956`, missing `0`
-- `python3 tools/rapier_pub_style_audit.py run` -> mapped entries `315` (style aliases documented)
+- `moon run --target native tools/rapier_pub_audit.mbtx -- run` -> `rapier2d 1834/1834`, `rapier3d 1956/1956`, missing `0`
+- `moon run --target native tools/rapier_pub_style_audit.mbtx -- run` -> mapped entries `315` (style aliases documented)
 - TODO/FIXME sweep across moon_rapier source found no active TODO/FIXME markers; `panic()` occurrences are internal invariant guards in data structures.
 
 ## Per-file Checklist
